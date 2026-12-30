@@ -1,0 +1,112 @@
+/// Looks for the faults that break a scenario, and then for the fewest of them.
+namespace rewound
+
+/// The engine that all programs are forks of.
+pub linear struct Base { priv rt: bless.Runtime, priv desk: std.sync.Shared<std.sync.Mutex<Desk>> }
+
+pub fn Base.new() -> Result<Base, str> {
+    let desk = new_desk()
+    match new_base(desk) {
+        .Ok(rt) => .Ok(Base { rt, desk }),
+        .Err(why) => { let _ = std.sync.Shared.release_mutex<Desk>(move desk); .Err(why) }
+    }
+}
+
+pub fn Base.drop(move b: Base) {
+    let Base { desk, .. } = move b
+    let _ = std.sync.Shared.release_mutex<Desk>(move desk)
+}
+
+priv fn Base.run(b: Base, s: Scenario, move fate: Fate, keeps_steps: bool) -> Run {
+    std.sync.Shared.with_mutex<Desk, ()>(b.desk, |mut d: Desk| { d.random = 1; d.asks = [] })
+    run_world(b, s, move fate, keeps_steps)
+}
+
+/// The run with exactly these faults, step by step.
+pub fn Base.replay(b: Base, s: Scenario, faults: Vec<Fault>) -> Run { b.run(s, Fate { given: .Some(faults.clone()), random: 0, most: 0 }, true) }
+
+/// What a search found: `tried` runs, and the faults of the one that broke.
+@derive(std.Json)
+pub struct Found {
+    pub tried: u64
+    pub broken: Option<str>
+    /// As the search met them, and the fewest that still break it in the same way.
+    pub first: Vec<Fault>
+    pub fewest: Vec<Fault>
+    pub shrink_runs: u64
+}
+
+/// Tries the seeds from `seed` on, `count` of them, until one breaks the scenario.
+pub fn Base.search(b: Base, s: Scenario, seed: u64, count: u64) -> Found {
+    for i in 0..count {
+        let run = b.run(s, Fate { given: .None, random: std.hash.mix64(seed + i), most: s.faults }, false)
+        if run.broken is .Some(why) {
+            let (fewest, shrink_runs) = b.shrink(s, run.faults, why)
+            return Found { tried: i + 1, broken: .Some(why.clone()), first: run.faults.clone(), fewest, shrink_runs }
+        }
+    }
+    Found { tried: count, broken: .None, first: [], fewest: [], shrink_runs: 0 }
+}
+
+/// Takes faults away, one at a time, and makes those that stay as simple as possible, while the scenario breaks in the same way.
+priv fn Base.shrink(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> (Vec<Fault>, u64) {
+    let best = faults.clone()
+    let runs: u64 = 0
+    let at: u64 = 0
+    while at < best.len() {
+        let (fewer, tried) = b.without(s, best, at, why)
+        runs += tried
+        if fewer is .Some(list) { best = list.clone(); at = 0 } else { at += 1 }
+    }
+    for i in 0..best.len() {
+        for value in 1..best[i].value {
+            let simpler = best.clone()
+            simpler[i].value = value
+            runs += 1
+            if b.breaks(s, simpler, why) { best = simpler; break }
+        }
+    }
+    (best, runs)
+}
+
+/// `faults` without the one at `at`, if that still breaks the scenario. A fault less can mean that a later one has to come
+/// sooner: without the first crash of a program, what was its fifth step is now its third.
+priv fn Base.without(b: Base, s: Scenario, faults: Vec<Fault>, at: u64, why: str) -> (Option<Vec<Fault>>, u64) {
+    let fewer: Vec<Fault> = []
+    for i in 0..faults.len() { if i != at { fewer.push(faults[i].clone()) } }
+    let runs: u64 = 1
+    if b.breaks(s, fewer, why) { return (.Some(fewer), runs) }
+    for i in 0..fewer.len() {
+        for nth in 1..fewer[i].nth {
+            let sooner = fewer.clone()
+            sooner[i].nth = nth
+            runs += 1
+            if b.breaks(s, sooner, why) { return (.Some(sooner), runs) }
+        }
+    }
+    (.None, runs)
+}
+
+priv fn Base.breaks(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> bool {
+    match b.run(s, Fate { given: .Some(faults.clone()), random: 0, most: 0 }, false).broken { .Some(other) => other == why, .None => false }
+}
+
+/// `crash:shop.3=1,lose:shop>payments.1=1`: a run as text, short enough for a link.
+pub fn faults_to_text(faults: Vec<Fault>) -> str { std.text.join(["${f.site}.${f.nth}=${f.value}" for f in faults], ",") }
+
+/// `.None` if the text is not a list of faults.
+pub fn faults_from_text(text: str) -> Option<Vec<Fault>> {
+    let out: Vec<Fault> = []
+    if text.is_empty() { return .Some(out) }
+    for part in text.split(",") {
+        let sides = part.split("=")
+        if sides.len() != 2 { return .None }
+        let words = sides[0].split(".")
+        if words.len() < 2 { return .None }
+        let last = words.pop() ?? return .None
+        let nth = std.num.parse_u64(last) ?? return .None
+        let value = std.num.parse_u64(sides[1]) ?? return .None
+        out.push(Fault { site: std.text.join(words, "."), nth, value })
+    }
+    .Some(out)
+}

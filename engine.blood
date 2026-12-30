@@ -1,0 +1,123 @@
+/// One JavaScript engine, cut off from the machine. Time, random bytes and all input and output come from the world.
+namespace rewound
+
+/// What a program asked of the world during one turn. The world answers later, as an event.
+priv struct Ask { op: str, id: u64, args: str }
+
+/// What the engine and the world share while a program runs.
+priv struct Desk {
+    /// An answer until the engine fetches it.
+    reply: str
+    now_us: u64
+    random: u64
+    asks: Vec<Ask>
+    digests: crypto.Md5Table
+}
+
+priv const FN_WORLD: u64 = 1
+priv const FN_HOLD: u64 = 2
+priv const FN_RANDOM: u64 = 3
+priv const FN_CRYPTO: u64 = 4
+priv const FN_LOG: u64 = 5
+priv const FN_TIMER: u64 = 6
+
+/// Bless never calls a function below 4096 as a pointer: `Inside.invoke` tells them apart by `user_data`.
+priv const HOST_CB: u64 = 4096
+priv const CB_REPLY: i64 = -102
+
+/// 2026-01-01T00:00:00Z. Every world starts then.
+priv const EPOCH_MS: u64 = 1_767_225_600_000
+
+/// Time stands still while a program computes, except for a microsecond each time it looks. So a loop that waits for the
+/// clock ends, and ends the same way each time.
+priv layer WorldClock(desk: std.sync.Shared<std.sync.Mutex<Desk>>): std.sys.Clock {
+    fn now() -> u64 { std.sync.Shared.with_mutex<Desk, u64>(desk, |mut d: Desk| -> u64 { d.now_us += 1; d.now_us * 1000 }) }
+    fn wall() -> std.time.Timestamp {
+        let us = std.sync.Shared.with_mutex<Desk, u64>(desk, |mut d: Desk| -> u64 { d.now_us += 1; d.now_us })
+        std.time.Timestamp { ns: ((EPOCH_MS * 1000 + us) * 1000).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn text_at(args: [std.json.Value], i: u64) -> str { if i < args.len() { args[i].as_str() ?? "" } else { "" } }
+priv fn u64_at(args: [std.json.Value], i: u64) -> u64 { if i < args.len() { args[i].as_u64() ?? 0 } else { 0 } }
+
+priv fn json_list(text: str) -> Vec<std.json.Value> {
+    let parsed = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out: Vec<std.json.Value> = []
+    for i in 0..parsed.len() { if parsed.at_view(i) is .Some(v) { out.push(v.to_owned()) } }
+    out
+}
+
+priv fn Desk.call(mut d: Desk, op: u64, args_json: str, lent: [u8]) -> str {
+    if op == FN_HOLD { return "null" }
+    let args = json_list(args_json)
+    if op == FN_LOG { d.asks.push(Ask { op: "log", id: 0, args: args_json.clone() }); return "null" }
+    if op == FN_TIMER { d.asks.push(Ask { op: "timer", id: u64_at(args, 0), args: args_json.clone() }); return "null" }
+    if op == FN_WORLD { d.asks.push(Ask { op: text_at(args, 0), id: u64_at(args, 1), args: text_at(args, 2) }); return "null" }
+    if op == FN_RANDOM {
+        let bytes: Vec<u8> = []
+        for _ in 0..u64_at(args, 0) {
+            d.random = std.hash.mix64(d.random.wrapping_add(0x9e37_79b9_7f4a_7c15))
+            bytes.push((d.random & 255).to_u8())
+        }
+        return std.json.encode<str>(std.enc.base64_str(bytes, .Standard))
+    }
+    // The first of `args` stands for the lent bytes.
+    let name = text_at(args, 1)
+    let rest = args[2..args.len()]
+    if name.starts_with("md5") { crypto.call_md5(mut d.digests, name, rest, lent) ?? "null" } else { crypto.call(name, rest, lent) }
+}
+
+priv layer Inside(desk: std.sync.Shared<std.sync.Mutex<Desk>>): bless.OsAbi needs { bless.OsAbi } {
+    fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], _kind: u32, mut _out_buf: [u8]) -> i64 {
+        std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.reply = d.call(user_data, std.text.from_utf8_lossy(args_json), lent) })
+        CB_REPLY
+    }
+    fn reply_len() -> i64 { std.sync.Shared.with_mutex<Desk, i64>(desk, |mut d: Desk| -> i64 { d.reply.len().to_i64() }) }
+    fn take_reply(mut out_buf: [u8]) -> i64 {
+        let reply = std.sync.Shared.with_mutex<Desk, str>(desk, |mut d: Desk| -> str { std.mem.replace(mut d.reply, "") })
+        std.slice.copy_bytes(mut out_buf, std.bytes.of_str(reply)).to_i64()
+    }
+    ..
+}
+
+priv fn new_desk() -> std.sync.Shared<std.sync.Mutex<Desk>> {
+    std.sync.Shared.new_mutex<Desk>(Desk { reply: "", now_us: 0, random: 1, asks: [], digests: crypto.Md5Table.new() })
+}
+
+/// An engine in which js/runtime.ts has run. Programs run in forks of it. `.Err` says why it does not start.
+priv fn new_base(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Result<bless.Runtime, str> {
+    provide { WorldClock(desk), bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
+        let rt = bless.rt_new()
+        let limits = bless.diag_limits_default()
+        limits.has_timeout_ms = false
+        limits.has_max_heap_bytes = false
+        limits.has_max_output_bytes = false
+        limits.max_source_bytes = 268_435_456
+        limits.max_array_length = 4_294_967_295
+        assert bless.rt_set_limits(mut rt, limits) is .None
+        bless.rt_allow_units(mut rt)
+        for (name, arity, id) in [
+            ("__rewound", 3u32, FN_WORLD), ("__bless_hold", 1u32, FN_HOLD), ("__bless_random", 1u32, FN_RANDOM),
+            ("__bless_crypto", 7u32, FN_CRYPTO), ("__bless_log", 2u32, FN_LOG), ("__bless_timer", 2u32, FN_TIMER),
+        ] {
+            bless.rt_register_host_fn(mut rt, name, arity, bless.HOST_FLAG_SYNC, HOST_CB, id)
+        }
+        let out = provide { Inside(desk) } { bless.rt_session_start_packed(mut rt, RUNTIME) }
+        if !out.ok { return .Err(out.error.message.clone()) }
+        bless.rt_freeze_strings(mut rt)
+        .Ok(move rt)
+    }
+}
+
+/// Calls a function of js/runtime.ts, at `now_us`. Returns what the program asked for, and why the call failed if it did.
+priv fn turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut rt: bless.Runtime, now_us: u64, name: str, args: str) -> (Vec<Ask>, Option<str>) {
+    provide { WorldClock(desk), bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
+        std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.now_us = now_us })
+        let out = provide { Inside(desk) } { bless.rt_session_call(mut rt, name, args) }
+        let asks = std.sync.Shared.with_mutex<Desk, Vec<Ask>>(desk, |mut d: Desk| -> Vec<Ask> { std.mem.replace(mut d.asks, []) })
+        (move asks, if out.ok { .None } else { .Some(out.error.message.clone()) })
+    }
+}

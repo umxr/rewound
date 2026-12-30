@@ -1,0 +1,8 @@
+{
+  "name": "A paid order",
+  "nodes": [
+    { "name": "payments", "file": "payments.js", "crashes": false },
+    { "name": "shop", "file": "shop-write-first.js", "crashes": true },
+    { "name": "warehouse", "file": "warehouse.js", "crashes": false }
+  ]
+}

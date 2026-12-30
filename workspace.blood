@@ -1,0 +1,5 @@
+Workspace {
+    members: [".", "cli", "vendor/bless/pkg/bless", "vendor/bless/pkg/regex", "vendor/bless/pkg/wasm", "vendor/bless/pkg/crypto", "vendor/bless/pkg/rsa", "vendor/bless/pkg/p521", "vendor/bless/pkg/embed"]
+    toolchain: "0.0.28"
+    grants: []
+}

@@ -1,0 +1,7 @@
+/vendor/
+/build/
+/dist/
+/runtime.blood
+.DS_Store
+/.vercel/
+.env*

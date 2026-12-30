@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rewound: a time machine for servers</title>
+<meta name="description" content="A real webhook handler in a simulated world. Crash it at any step, and share a link that replays the crash.">
+<meta property="og:title" content="Rewound: a time machine for servers">
+<meta property="og:description" content="A real webhook handler in a simulated world. Crash it at any step, and share a link that replays the crash.">
+<meta property="og:image" content="https://rewound-blood.vercel.app/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M4 1v6M4 10v5M12 1v14' stroke='%23c4123a' stroke-width='2'/></svg>">
+<link rel="stylesheet" href="style.css">
+
+<header>
+  <p class="what">Rewound, a time machine for servers</p>
+  <h1 id="verdict" aria-live="polite">Starting the world…</h1>
+  <p id="story"></p>
+  <div class="actions">
+    <button id="find" class="main">Look for a bug</button>
+    <button id="calm">Remove all faults</button>
+    <button id="share">Copy link to this run</button>
+  </div>
+</header>
+
+<main>
+  <section id="record" aria-label="What happened">
+    <div class="lanes" id="lanes" aria-hidden="true"></div>
+    <div class="roll"><svg id="lines" aria-hidden="true"></svg><ol id="steps"></ol></div>
+  </section>
+
+  <aside>
+    <section id="here" aria-label="The selected step">
+      <h2 id="moment"></h2>
+      <div id="chances"></div>
+      <h3>Files on the disk of the shop</h3>
+      <dl id="disk"></dl>
+    </section>
+    <section id="code">
+      <div class="files" role="group" aria-label="Files">
+        <button data-file="shop" aria-pressed="true">shop.js</button><button data-file="payments" aria-pressed="false">payments.js</button><button data-file="warehouse" aria-pressed="false">warehouse.js</button>
+      </div>
+      <label id="versions">Version <select id="version">
+        <option value="shop">The usual handler</option>
+        <option value="shop-write-first">Write first, then ship</option>
+        <option value="shop-key">Ship with an idempotency key</option>
+        <option value="mine" hidden>Your version</option>
+      </select></label>
+      <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Source code"></textarea>
+      <p id="note">Change the handler, and the world runs again.</p>
+    </section>
+  </aside>
+</main>
+
+<footer>
+  <p>The handler runs in Bless, a JavaScript engine written in Blood. The clock, the network, the disk and the crashes are simulated. The WebAssembly file imports nothing, so the same link always gives the same run. Nothing leaves this tab. <a href="https://github.com/umxr/rewound">Source code</a>, <a href="licenses/bless-third-party.md">licences of others</a>.</p>
+</footer>
+<script type="module" src="page.mjs"></script>

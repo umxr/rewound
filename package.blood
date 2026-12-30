@@ -1,0 +1,11 @@
+/// `rewound`: runs JavaScript servers in a simulated world, where one list of faults decides everything that goes wrong.
+Package {
+    name: "rewound"
+    version: "0.1.0"
+    caps: [.Clock, .Fs]
+    ffi: Ffi { symbols: ["rw_*"] }
+    deps: [
+        Dep { name: "bless", source: .Path { path: "vendor/bless/pkg/bless" }, caps: [.Clock] },
+        Dep { name: "crypto", source: .Path { path: "vendor/bless/pkg/crypto" }, caps: [.Fs] },
+    ]
+}

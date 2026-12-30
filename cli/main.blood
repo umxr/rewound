@@ -1,0 +1,65 @@
+/// `rewound find WORLD.json` looks for a way to break a world, and `rewound replay WORLD.json FAULTS` shows one.
+namespace cli_rewound
+
+@derive(std.Json)
+priv struct FileNode { name: str, file: str, crashes: bool = false }
+@derive(std.Json)
+priv struct WorldFile { name: str, nodes: Vec<FileNode>, faults: u64 = 3, until_ms: u64 = 600_000 }
+
+priv fn load(path: str) -> rewound.Scenario needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = std.json.decode<WorldFile>(std.sys.Fs.read_text(path)?)?
+    let dir = std.path.parent(path) ?? "."
+    let nodes: Vec<rewound.NodeSpec> = []
+    for n in file.nodes { nodes.push(rewound.NodeSpec { name: n.name.clone(), code: std.sys.Fs.read_text(std.path.join(dir, n.file))?, crashes: n.crashes }) }
+    rewound.Scenario { name: file.name.clone(), nodes, faults: file.faults, until_ms: file.until_ms }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))? }
+
+priv fn pad(text: str, size: u64) -> str { let out = text.clone(); while out.len() < size { out.push(" ") }; out }
+
+priv fn show(run: rewound.Run) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for s in run.steps {
+        let ms = s.at_us / 1000
+        let at = "${ms / 1000}.${pad_zeros(ms % 1000)}s"
+        say("${pad(at, 9)} ${pad(s.node, 10)} ${pad(s.kind, 8)} ${s.text}${if s.peer == "" { "" } else { " [${s.peer}]" }}")?
+    }
+}
+priv fn pad_zeros(n: u64) -> str { if n < 10 { "00${n}" } else if n < 100 { "0${n}" } else { "${n}" } }
+
+const USAGE: str = "usage: rewound find WORLD.json [SEEDS]\n       rewound replay WORLD.json [FAULTS] [--json]\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() < 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let scenario = load(args[1])?
+            let base = match rewound.Base.new() { .Ok(b) => b, .Err(why) => { std.sys.Stdio.eprintln("rewound: ${why}"); return 1 } }
+            defer rewound.Base.drop(move base)
+            if args[0] == "replay" {
+                let given = if args.len() > 2 && args[2] != "--json" { args[2].clone() } else { "" }
+                let .Some(faults) = rewound.faults_from_text(given) else { std.sys.Stdio.eprintln("rewound: that is no list of faults"); return 2 }
+                let run = base.replay(scenario, faults)
+                if args[args.len() - 1] == "--json" { say(std.json.encode<rewound.Run>(run))?; return 0 }
+                show(run)?
+                say(if run.broken is .Some(why) { "\nBroken: ${why}" } else { "\nNothing broke." })?
+                return if run.broken is .Some(_) { 1 } else { 0 }
+            }
+            if args[0] != "find" { std.sys.Stdio.eprintln(USAGE); return 2 }
+            let count = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 10_000 } else { 10_000 }
+            let began = std.sys.Clock.now()
+            let found = base.search(scenario, 1, count)
+            let ms = (std.sys.Clock.now() - began) / 1_000_000
+            let .Some(why) = found.broken else { say("Nothing broke in ${found.tried} worlds, ${ms} ms.")?; return 0 }
+            say("Broken: ${why}\nWorld ${found.tried} broke, ${ms} ms. Faults: ${found.first.len()}, and ${found.fewest.len()} after ${found.shrink_runs} smaller tries.\n")?
+            show(base.replay(scenario, found.fewest))?
+            say("\nAgain: rewound replay ${args[1]} '${rewound.faults_to_text(found.fewest)}'")?
+            1
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("rewound: ${path}: ${kind.message()}"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("rewound: a file is not UTF-8"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("rewound: ${"the world file"} is not what it should be"); 1 },
+        }
+    }
+}

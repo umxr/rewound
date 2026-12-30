@@ -1,0 +1,101 @@
+/* The page is the paper strip of a flight recorder: a pale green grid, ink for what happened, and red for faults only. */
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#eff4ef, #0f1613);
+  --sheet: light-dark(#f8fbf8, #151e1a);
+  --grid: light-dark(#d3e1d6, #1f2c26);
+  --ink: light-dark(#15241c, #dce8e0);
+  --faint: light-dark(#5a6d62, #8fa398);
+  --fault: light-dark(#c4123a, #ff5c78);
+  --on-fault: light-dark(#fff, #1c0408);
+  --lit: light-dark(#dcebdf, #22332b);
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --row: 30px;
+  --lane: 74px;
+  --time: 68px;
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 28px clamp(16px, 4vw, 56px) 40px; background: var(--paper); color: var(--ink); font: 16px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; }
+button, select, textarea { font: inherit; color: inherit; }
+button, select { min-height: 36px; padding: 5px 13px; background: var(--sheet); border: 1px solid var(--faint); border-radius: 3px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--ink); }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+header { margin-bottom: 26px; }
+.what { margin: 0; color: var(--faint); }
+h1 { margin: 2px 0 4px; font-size: clamp(32px, 5.4vw, 60px); line-height: 1.06; font-weight: 600; letter-spacing: -.025em; text-wrap: balance; }
+.is-broken h1 { color: var(--fault); }
+#story { margin: 0 0 18px; max-width: 66ch; min-height: 1.5em; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.main { background: var(--ink); color: var(--paper); border-color: var(--ink); font-weight: 600; }
+
+main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, 470px); gap: 32px; align-items: start; }
+#record { background: var(--sheet) repeating-linear-gradient(var(--grid) 0 1px, transparent 1px var(--row)); border: 1px solid var(--grid); }
+.lanes { position: sticky; top: 0; z-index: 2; height: var(--row); padding-left: var(--time); background: var(--sheet); border-bottom: 1px solid var(--faint); display: flex; font-size: 13px; font-weight: 600; }
+.lanes span { width: var(--lane); text-align: center; line-height: calc(var(--row) - 1px); }
+.roll { position: relative; }
+#lines { position: absolute; left: var(--time); top: 0; pointer-events: none; overflow: visible; }
+#steps { margin: 0; padding: 0; list-style: none; }
+#steps button { display: grid; grid-template-columns: calc(var(--time) + 3 * var(--lane)) minmax(0, 1fr); width: 100%; height: var(--row); min-height: 0; padding: 0 10px 0 0; background: none; border: 0; border-radius: 0; text-align: left; line-height: var(--row); }
+#steps button:hover { background: color-mix(in srgb, var(--lit) 50%, transparent); }
+#steps [aria-current] { background: var(--lit); }
+#steps button:focus-visible { outline-offset: -2px; }
+#steps time { padding-left: 10px; font: 12px/var(--row) var(--mono); color: var(--faint); font-variant-numeric: tabular-nums; }
+#steps b { font-weight: 600; }
+#steps button > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#steps .can-fail::after { content: ""; position: absolute; right: 10px; width: 9px; height: 9px; margin-top: calc(var(--row) / 2 - 4.5px); border: 1.5px solid var(--fault); border-radius: 50%; }
+#steps .is-fault.can-fail::after { background: var(--fault); }
+#steps .can-fail { padding-right: 28px; }
+#steps .is-fault > span { color: var(--fault); }
+#steps .gap { height: var(--row); line-height: var(--row); padding-left: calc(var(--time) + 3 * var(--lane)); color: var(--faint); font-size: 13px; font-style: italic; }
+
+#lines line, #lines path { stroke: var(--ink); stroke-width: 1.5; fill: none; }
+#lines .life { stroke: var(--faint); }
+#lines .dead { stroke: var(--fault); stroke-dasharray: 2 5; }
+#lines circle { fill: var(--ink); }
+#lines .fault { stroke: var(--fault); }
+#lines .mark { stroke: var(--fault); stroke-width: 2.5; }
+
+aside { display: grid; gap: 26px; position: sticky; top: 16px; }
+h2 { margin: 0 0 10px; font-size: 20px; line-height: 1.3; font-weight: 600; }
+h3 { margin: 18px 0 6px; font-size: 14px; font-weight: 600; color: var(--faint); }
+#chances { display: flex; flex-wrap: wrap; gap: 8px; }
+#chances p { margin: 0; color: var(--faint); }
+#chances button { border-color: var(--fault); color: var(--fault); }
+#chances button[aria-pressed=true] { background: var(--fault); color: var(--on-fault); }
+dl { margin: 0; font: 13px/1.6 var(--mono); }
+dt { float: left; margin-right: 1.5ch; }
+dd { margin: 0; overflow-wrap: anywhere; }
+dl p { margin: 0; color: var(--faint); font: 15px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; }
+
+.files { display: flex; }
+.files button { flex: 1; padding-inline: 6px; border-radius: 0; margin-left: -1px; font: 13px var(--mono); }
+.files button[aria-pressed=true] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+#versions { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+#versions select { flex: 1; min-width: 0; }
+textarea { display: block; width: 100%; height: 360px; padding: 12px; background: var(--sheet); border: 1px solid var(--grid); border-radius: 0; font: 12.5px/1.6 var(--mono); tab-size: 2; white-space: pre; resize: vertical; }
+textarea:read-only { color: var(--faint); }
+#note { margin: 6px 0 0; color: var(--faint); font-size: 14px; }
+footer { margin-top: 36px; max-width: 72ch; color: var(--faint); font-size: 14px; }
+
+@media (max-width: 960px) {
+  main { grid-template-columns: minmax(0, 1fr); }
+  aside { display: contents; }
+  /* The strip can be long, so what belongs to a step stays in sight. */
+  #here { position: sticky; bottom: 0; z-index: 3; margin: -16px calc(-1 * clamp(16px, 4vw, 56px)) 0; padding: 12px clamp(16px, 4vw, 56px) 14px; background: var(--paper); border-top: 1px solid var(--faint); }
+  #here h2 { font-size: 16px; margin-bottom: 8px; }
+  #here h3 { margin: 10px 0 2px; }
+}
+@media (max-width: 560px) {
+  :root { --lane: 50px; --time: 54px; }
+  body { font-size: 15px; }
+  #steps time { padding-left: 6px; font-size: 11px; }
+  .lanes { font-size: 11px; }
+  #steps button { font-size: 13px; }
+  /* The lane already says who. */
+  #steps b { display: none; }
+  textarea { font-size: 16px; }
+}
+#story.is-code { font: 13px/1.5 var(--mono); white-space: pre-wrap; }
+a { color: inherit; }
