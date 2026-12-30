@@ -23,12 +23,14 @@ Again: rewound replay demo/world.json 'crash:shop.3=1'
 
 ## How it works
 
-- Every program runs in a fork of one JavaScript engine, [Bless](https://github.com/ryuzcorp/bless), which is written in [Blood](https://github.com/anomalyco/blood). The clock, random bytes, timers, `fetch` and `node:fs/promises` all come from the simulated world.
+- Every program runs in a fork of one JavaScript engine, [Bless](https://github.com/ryuzcorp/bless), which is written in [Blood](https://github.com/anomalyco/blood). The clock, random bytes, timers, `fetch`, `node:http` and `node:fs/promises` all come from the simulated world.
 - A world has one queue of events and one clock. A run depends on the programs and the list of faults, and on nothing else. The WebAssembly build has no imports, so it has no way to find out the time or anything else.
 - Faults: a process dies, a machine loses power (writes that nobody flushed may be lost, kept or cut in half), a message gets lost, a message is late.
 - `find` tries worlds with up to three faults by chance. Then it takes faults away for as long as the world still breaks in the same way.
+- `node:http`, `node:https`, `node:net` and `node:tls` are Bless's own. Below them, `js/net.ts` answers the system calls with a network in memory. Whole HTTP messages cross the simulated network, so a fault loses or delays a message, and not a packet.
+- An error or a rejected promise that nobody handles ends the process, as in Node. A process that failed starts again after a second, without its memory.
 - Packages come from `node_modules`, or on the page from the npm registry. Bless's own copy of Node's module loader finds them. A program loads once, and each world gets a copy of it, unless it looked at the clock or at a random number while it loaded.
-- To go back in time and change something, it runs the world again from the start with another list. It does not store snapshots: a run of the demo takes less than a millisecond, and one with `stripe` and `zod` takes about 1.5.
+- To go back in time and change something, it runs the world again from the start with another list. It does not store snapshots: a run of the demo takes less than a millisecond, one with `stripe` and `zod` takes about 2, and one with Express takes about 3.
 
 ## Build
 
@@ -43,7 +45,7 @@ python3 -m http.server -d dist
 
 ## Your own world
 
-A world is a JSON file with programs, as `demo/world.json` is. A program is one JavaScript module with `export default { fetch(request) {} }`. The name of a program is its host name. A program can say what must never happen:
+A world is a JSON file with programs, as `demo/world.json` is. A program is a server that listens with `node:http`, a module with `export default { fetch(request) {} }`, or one that only asks others. The name of a program is its host name. A program can say what must never happen:
 
 ```js
 import { always, atEnd } from 'rewound';
@@ -70,16 +72,38 @@ World 5 broke, 12 ms. Faults: 3, and 1 after 3 smaller tries.
 
 `stripe` waits 80 seconds before it tries again, and by then the queue has sent the order a second time. `shop-key.js` has the repair.
 
+`examples/express` sends one welcome email to a new customer:
+
+```
+$ npm install --prefix examples/express
+$ rewound find examples/express/world.json
+Broken: customer welcomed 2 times
+...
+0.020s    mail       lost     the answer 200 gets lost [shop]
+5.015s    shop       leave    stops waiting [mail]
+5.015s    shop       exit     nobody handled the rejection TimeoutError: The operation was aborted due to timeout
+5.020s    website    failed   the connection was reset [shop]
+6.015s    shop       boot     starts again
+7.020s    website    send     POST /signup [shop]
+...
+7.030s    mail       broken   customer welcomed 2 times
+
+Again: rewound replay examples/express/world.json 'lose:mail>shop.2=1'
+```
+
+Express 4 does not look at the promise of an async handler. One lost answer rejects it, that kills the server, and the server forgets whom it has welcomed. Express 5 answers 500 instead. After `npm install --prefix examples/express express@5`, the same code survives 10,000 worlds. [Watch it on the page](https://rewound-blood.vercel.app/#v=express-4&faults=lose:mail%3Eshop.2=1).
+
 ## What it cannot do
 
-- This is a first demo. It runs modules with a web-standard `fetch` handler, and not any Node server: no `node:http`, no streamed bodies, no databases, no TCP. Bodies are text.
-- Packages that need sockets, processes, threads or native code load, but fail when they use them. Packages with a build for workers get that one, which uses `fetch`. The command finds what a package declares in its `package.json`, and nothing else.
-- A rejected promise that nobody handles does not end the process, as it does in Node.
-- The page has two worlds, and only their shop can be changed. It installs the latest version of a package, and the link keeps that version. It leaves out optional dependencies.
+- This is a first demo. A connection to another machine speaks HTTP and nothing else, so there are no databases and no WebSockets. Bodies are text, and arrive whole.
+- Of `node:fs` it has seven functions of the promises. `node:zlib` and `Intl` are not there. `got` does not start for that reason.
+- Express 4 and 5, Fastify, Koa, Hono, axios and node-fetch answer as in Node in a small comparison. Packages that need processes, threads or native code fail when they use them. The command finds what a package declares in its `package.json`, and nothing else.
+- If a server dies while it answers a `fetch`, the error has the code `ECONNRESET`. Node often says `UND_ERR_SOCKET`.
+- The page has three worlds, and only their shop can be changed. It installs the latest version of a package, and the link keeps that version. It leaves out optional dependencies.
 - 10,000 worlds in which nothing broke are not a proof. The faults are chosen by chance.
 - The engine is Bless and not V8. Code that depends on how V8 orders or times things can act in another way.
 - A program that never stops blocks the command. The page ends it after ten seconds.
 
-`test/node.test.mjs` runs the demo handler in real Node, with a real server and a real `kill -9`. It ships twice there as well.
+`test/node.test.mjs` runs the demo handler in real Node, with a real server and a real `kill -9`. It ships twice there as well. `test/http.test.mjs` compares how a process ends with real Node.
 
 MIT. See [THIRD-PARTY.md](THIRD-PARTY.md) for Bless.

@@ -1,0 +1,6 @@
+{
+  "name": "express-world",
+  "private": true,
+  "type": "module",
+  "dependencies": { "express": "4.22.3" }
+}

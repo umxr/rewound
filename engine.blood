@@ -31,6 +31,9 @@ priv const HOST_CB: u64 = 4096
 priv const CB_REPLY: i64 = -102
 priv const CB_BYTES: i64 = -103
 
+/// Listeners for rejections can reject too.
+priv const MOST_REJECTIONS: u64 = 100
+
 /// 2026-01-01T00:00:00Z. Every world starts then.
 priv const EPOCH_MS: u64 = 1_767_225_600_000
 
@@ -165,10 +168,18 @@ priv fn turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared
     provide { WorldClock(desk), bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
         std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.now_us = now_us })
         let out = provide { Inside(desk, files) } { bless.rt_session_call(mut rt, name, args) }
+        // As in Node, a promise that is still rejected now ends the process.
+        for _ in 0..MOST_REJECTIONS {
+            if !out.ok || !bless.rt_has_rejections(mut rt) { break }
+            out = provide { Inside(desk, files) } { bless.rt_session_call(mut rt, "settle", "[]") }
+        }
         let asks = std.sync.Shared.with_mutex<Desk, Vec<Ask>>(desk, |mut d: Desk| -> Vec<Ask> { std.mem.replace(mut d.asks, []) })
         (move asks, if out.ok { .None } else { .Some(out.error.message.clone()) })
     }
 }
+
+/// More units than this do not get ready, for a program that makes new code all the time.
+priv const MOST_READY: u64 = 1000
 
 /// A program that has started, to make copies of.
 priv struct Prepared {
@@ -183,6 +194,8 @@ priv struct Prepared {
     /// later, for which it must not have looked at the clock either.
     is_same_at_first: bool
     is_same_later: bool
+    /// How many units `rt` has ready, see `make_ready`.
+    ready: u64
     /// What came of the start.
     asks: Vec<Ask>
     failed: Option<str>
@@ -198,8 +211,22 @@ priv fn prepare(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Sha
     let is_same_at_first = random == 1 && bless.rt_random_state(rt) == before
     let _ = bless.abi_gc_collect(mut rt)
     bless.rt_freeze_strings(mut rt)
+    // What it compiled until now, it has.
+    bless.rt_ready_units(mut rt, [])
     let size = bless.rt_program_size(rt)
     let spare = bless.rt_take_program(mut rt)
     // The engine itself looks at the clock once, when a call begins.
-    Prepared { rt, code: .Some(spare.clone()), spare, size, args, is_same_at_first, is_same_later: is_same_at_first && now_us <= 1, asks, failed }
+    Prepared { rt, code: .Some(spare.clone()), spare, size, args, is_same_at_first, is_same_later: is_same_at_first && now_us <= 1, ready: 0, asks, failed }
+}
+
+/// `used` is a copy that has compiled more code. The next copies get that code compiled, but it runs only when they ask for it.
+priv fn make_ready(mut p: Prepared, used: bless.Runtime) {
+    let units = bless.rt_late_units(used)
+    if units.is_empty() || p.ready + units.len() > MOST_READY { return }
+    p.ready += units.len()
+    bless.rt_give_program(mut p.rt, std.mem.replace(mut p.spare, bless.rt_take_program(mut p.rt)))
+    bless.rt_ready_units(mut p.rt, units)
+    p.size = bless.rt_program_size(p.rt)
+    p.spare = bless.rt_take_program(mut p.rt)
+    p.code = .Some(p.spare.clone())
 }

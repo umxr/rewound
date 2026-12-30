@@ -21,9 +21,9 @@ import data from 'modern/data.json' with { type: 'json' };
 console.log(modern, from, named, deep, join('a', 'b'), data.n);
 export default { fetch() {} };`;
 const PACKAGES = {
-  'node_modules/modern/package.json': JSON.stringify({ name: 'modern', version: '2.0.0', type: 'module', exports: { '.': { worker: './worker.js', default: './node.js' }, './deep': './lib/deep.js', './data.json': './data.json' }, dependencies: { '@scope/old': '^1.0.0' } }),
-  'node_modules/modern/worker.js': "export { named as from } from '@scope/old'; export default 'worker';",
-  'node_modules/modern/node.js': "import 'node:net'; export default 'node'; export const from = '';",
+  'node_modules/modern/package.json': JSON.stringify({ name: 'modern', version: '2.0.0', type: 'module', exports: { '.': { worker: './worker.js', node: './node.js', default: './worker.js' }, './deep': './lib/deep.js', './data.json': './data.json' }, dependencies: { '@scope/old': '^1.0.0' } }),
+  'node_modules/modern/worker.js': "export default 'worker'; export const from = '';",
+  'node_modules/modern/node.js': "import 'node:net'; export { named as from } from '@scope/old'; export default 'node';",
   'node_modules/modern/lib/deep.js': "export const deep = 'deep';",
   'node_modules/modern/data.json': '{"n":7}',
   'node_modules/modern/node_modules/@scope/old/package.json': JSON.stringify({ name: '@scope/old', version: '1.5.0', main: 'main' }),
@@ -32,7 +32,7 @@ const PACKAGES = {
   'node_modules/@scope/old/lib/index.js': "module.exports = { named: require('../value').value };",
   'node_modules/@scope/old/value.js': "exports.value = 'old two';",
 };
-const SAID = 'worker old one old two deep a/b 7';
+const SAID = 'node old one old two deep a/b 7';
 
 const folder = (files, links = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'rewound-'));

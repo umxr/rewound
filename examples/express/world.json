@@ -1,0 +1,8 @@
+{
+  "name": "One customer, one welcome",
+  "nodes": [
+    { "name": "website", "file": "website.js" },
+    { "name": "shop", "file": "shop.js" },
+    { "name": "mail", "file": "mail.js" }
+  ]
+}

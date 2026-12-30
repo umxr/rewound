@@ -103,6 +103,8 @@ priv struct Node {
     is_up: bool
     /// The last serial number of each timer that is set.
     timers: Map<u64, u64>
+    /// The timers that the program does not wait for, see `unref` of Node.
+    idle: Set<u64>
 }
 
 /// Where faults come from: a list, or chance.
@@ -188,7 +190,7 @@ priv fn new_world(base: Base, scenario: Scenario, move fate: Fate, keeps_steps: 
     for i in 0..scenario.nodes.len() {
         w.nodes.push(Node {
             spec: scenario.nodes[i].clone(), rt: base.runtime(i, 0), disk: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
-            has_code: !base.is_started(i, 0), life: 0, is_up: false, timers: Map.new(),
+            has_code: !base.is_started(i, 0), life: 0, is_up: false, timers: Map.new(), idle: Set.new(),
         })
         w.after(0, .Boot(i))
     }
@@ -200,22 +202,28 @@ priv fn World.node_named(w: World, name: str) -> Option<u64> {
     .None
 }
 
-/// The process of `node` ends now. What it had in memory is gone, and whoever waits for it learns that the connection is.
+/// The process of `node` ends now, and starts again a little later.
 priv fn World.crash(mut w: World, node: u64, value: u64) {
     if value == 1 { w.step(node, "crash", "the process dies", "") } else {
         std.sim.sim_fs_crash(mut w.nodes[node].disk, value)
         w.step(node, "crash", "the power goes out", "")
         w.keep_disk(node)
     }
+    w.end_process(node)
+    w.after(RESTART_US, .Boot(node))
+}
+
+/// What the process had in memory is gone, and whoever waits for it learns that the connection is.
+priv fn World.end_process(mut w: World, node: u64) {
     w.nodes[node].is_up = false
     w.nodes[node].timers = Map.new()
+    w.nodes[node].idle = Set.new()
     for i in 0..w.exchanges.len() {
         if w.exchanges[i].is_open && w.exchanges[i].to == node && w.exchanges[i].to_life == w.nodes[node].life {
             w.exchanges[i].is_open = false
             w.after(TRIP_US, .Return { exchange: i, ok: false, value: "[\"ECONNRESET\",\"the connection was reset\"]" })
         }
     }
-    w.after(RESTART_US, .Boot(node))
 }
 
 priv fn World.turn(mut w: World, mut base: Base, node: u64, name: str, args: str) {
@@ -226,7 +234,10 @@ priv fn World.turn(mut w: World, mut base: Base, node: u64, name: str, args: str
     let (asks, failed) = turn(base.desk, base.files, mut w.nodes[node].rt, w.now_us, name, args)
     if !w.nodes[node].has_code {
         if bless.rt_program_size(w.nodes[node].rt) == base.nodes[node].size { base.nodes[node].code = .Some(bless.rt_take_program(mut w.nodes[node].rt)) }
-        else { w.nodes[node].has_code = true }
+        else {
+            w.nodes[node].has_code = true
+            make_ready(mut base.nodes[node], w.nodes[node].rt)
+        }
     }
     w.serve_all(node, asks, failed)
 }
@@ -253,11 +264,33 @@ priv fn World.serve(mut w: World, node: u64, ask: Ask) {
         w.serial += 1
         w.nodes[node].timers.insert(ask.id, w.serial)
         if args.len() < 2 || args[1].is_null() { let _ = w.nodes[node].timers.remove(ask.id); return }
+        let _ = w.nodes[node].idle.remove(ask.id)
         let ms = args[1].as_f64() ?? 0.0
         w.after((ms * 1000.0).to_u64(), .Timer { node, life: w.nodes[node].life, id: ask.id, serial: w.serial })
         return
     }
+    if ask.op == "ref" {
+        if args[0].as_bool() ?? true { let _ = w.nodes[node].idle.remove(ask.id) } else { let _ = w.nodes[node].idle.insert(ask.id) }
+        return
+    }
+    if ask.op == "exit" {
+        w.step(node, "exit", text_at(args, 1), "")
+        w.end_process(node)
+        // As a supervisor does it: what failed starts again, and what is done does not.
+        if u64_at(args, 0) != 0 { w.after(RESTART_US, .Boot(node)) }
+        return
+    }
     if ask.op == "leave" { w.leave(node, ask.id); return }
+    if ask.op == "hangup" {
+        if !w.exchanges[ask.id].is_open { return }
+        w.exchanges[ask.id].is_open = false
+        let peer = w.nodes[w.exchanges[ask.id].from].spec.name.clone()
+        let is_refused = text_at(args, 0) == "ECONNREFUSED"
+        w.message = ask.id + 1
+        w.step(node, "hangup", if is_refused { "refuses the connection" } else { "closes the connection without an answer" }, peer)
+        w.after(TRIP_US, .Return { exchange: ask.id, ok: false, value: if is_refused { "[\"ECONNREFUSED\",\"connection refused\"]" } else { "[\"ECONNRESET\",\"the connection was reset\"]" } })
+        return
+    }
     // Everything else reaches the world outside of the process, which can die right before.
     if w.nodes[node].spec.crashes {
         let value = w.fault("crash:${w.nodes[node].spec.name}", CRASH_KINDS, 12)
@@ -457,10 +490,24 @@ priv fn World.happen(mut w: World, mut base: Base, move event: Event) {
     }
 }
 
+/// Whether something is left to happen that somebody waits for.
+priv fn World.is_awaited(w: World) -> bool {
+    let has_idle = false
+    for n in w.nodes { if n.idle.len() > 0 { has_idle = true } }
+    if !has_idle { return !w.due.is_empty() }
+    for d in w.due {
+        match d.event {
+            .Timer { node, life, id, serial } => if w.nodes[node].life == life && (w.nodes[node].timers.get_cloned(id) ?? 0) == serial && !w.nodes[node].idle.contains(id) { return true },
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Lets the world run until nothing is left to happen, or something is broken.
 priv fn World.go(mut w: World, mut base: Base, until_us: u64) {
     let events: u64 = 0
-    while !w.due.is_empty() && w.broken is .None && events < MOST_EVENTS {
+    while w.is_awaited() && w.broken is .None && events < MOST_EVENTS {
         let first: u64 = 0
         for i in 1..w.due.len() {
             if (w.due[i].at_us, w.due[i].seq) < (w.due[first].at_us, w.due[first].seq) { first = i }

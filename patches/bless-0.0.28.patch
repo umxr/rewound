@@ -1,3 +1,120 @@
+diff --git a/pkg/bless/src/builtin/unit.blood b/pkg/bless/src/builtin/unit.blood
+index bc039ba..19e41e9 100644
+--- a/pkg/bless/src/builtin/unit.blood
++++ b/pkg/bless/src/builtin/unit.blood
+@@ -170,9 +170,50 @@ priv fn bi_unit_cell(vm: Vm, args: Vec<Slot>, at: u64) -> Option<u32> {
+     if index < cells.len() { .Some(cells[index]) } else { .None }
+ }
+ 
++/// A unit that a program compiled: its text, or what `bless.pack_module` made of that.
++pub struct LateUnit { packed: Vec<u8>, source: str, file: str, kind: u8, given: Vec<str> }
++
++/// A unit that is compiled and has not run.
++priv struct ReadyUnit { unit: LateUnit, lexical: Vec<bool>, has_await: bool, json: str, proto: u32 }
++
++/// Which units the program compiled since the last `rt_ready_units`.
++pub fn rt_late_units(rt: Runtime) -> Vec<LateUnit> { rt.active_vm.late_units.clone() }
++
++/// Compiles units ahead, so that a program which asks for them later does not have to wait. It cannot tell the difference.
++pub fn rt_ready_units(mut rt: Runtime, units: Vec<LateUnit>) {
++    for unit in units {
++        let made = if !unit.packed.is_empty() { unpack_module(unit.packed, mut rt.active_vm.strs) } else {
++            match unit_compile(unit.source, unit.file, unit.kind, unit.given, rt.active_vm.limits.max_source_bytes, mut rt.active_vm.strs) {
++                .Ok(unit) => unit_made(move unit),
++                .Err(_) => { continue }
++            }
++        }
++        let source = if unit.packed.is_empty() { unit.source.clone() } else { std.mem.replace(mut made.program.source, "") }
++        let UnitMade { program, lexical, has_await, json } = move made
++        let proto = vm_merge_module_program(mut rt.active_vm, move program, unit.file, source) + 1
++        rt.active_vm.ready_units.push(ReadyUnit { unit: unit.clone(), lexical, has_await, json, proto })
++    }
++    rt.active_vm.late_units = []
++}
++
++/// The unit if it was compiled ahead. Each is for one use.
++priv fn bi_unit_ready(mut vm: Vm, unit: LateUnit) -> Option<Slot> {
++    for i in 0..vm.ready_units.len() {
++        let other = vm.ready_units[i].unit
++        if other.kind != unit.kind || other.file != unit.file || other.given != unit.given || other.source != unit.source || other.packed != unit.packed { continue }
++        let ready = (try vm.ready_units.remove(i)).ok() ?? { return .None }
++        let id = bi_unit_closure(mut vm, ready.proto, ready.lexical, ready.has_await, unit.kind)
++        return .Some(bi_unit_answer(mut vm, id, ready.json))
++    }
++    .None
++}
++
+ priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
+     if val_is_obj(bi_core_arg(args, 0)) {
+         let .Some(bytes) = bi_typed_any_bytes(mut vm, args[0]) else { return SLOT_UNDEF }
++        let late = LateUnit { packed: bytes.clone(), source: "", file: str_get_utf8(vm.strs, val_as_id(args[1])), kind: UNIT_MODULE, given: [] }
++        if bi_unit_ready(mut vm, late) is .Some(ready) { return ready }
++        vm.late_units.push(late)
+         let made = unpack_module(bytes, mut vm.strs)
+         let source = std.mem.replace(mut made.program.source, "")
+         let (id, json) = bi_unit_place(mut vm, move made, source, str_get_utf8(vm.strs, val_as_id(args[1])), UNIT_MODULE)
+@@ -192,7 +233,10 @@ priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
+         for name in vm.heap.arrays[vm.heap.objs[val_as_id(names)].payload] { if val_is_str(name) { given.push(str_get_utf8(vm.strs, val_as_id(name))) } }
+     }
+     let kind = if is_script { UNIT_SCRIPT } else if is_function { UNIT_FUNCTION } else { UNIT_MODULE }
++    let late = LateUnit { packed: [], source: source.clone(), file: file.clone(), kind, given: given.clone() }
++    if bi_unit_ready(mut vm, late) is .Some(ready) { return ready }
+     let .Some((id, json)) = bi_unit_make(mut vm, source, file, kind, given) else { return SLOT_UNDEF }
++    vm.late_units.push(late)
+     bi_unit_answer(mut vm, id, json)
+ }
+ 
+@@ -220,17 +264,26 @@ priv fn bi_unit_make(mut vm: Vm, source: str, file: str, kind: u8, given: Vec<st
+             return .None
+         }
+     }
++    .Some(bi_unit_place(mut vm, unit_made(move unit), source, file, kind))
++}
++
++priv fn unit_made(move unit: Unit) -> UnitMade {
+     let lexical: Vec<bool> = []
+     for name in unit.names { lexical.push(unit_is_lexical(name)) }
+     let json = unit_json(unit)
+     let Unit { program, has_await, .. } = move unit
+-    .Some(bi_unit_place(mut vm, UnitMade { program: move program, lexical, has_await, json }, source, file, kind))
++    UnitMade { program: move program, lexical, has_await, json }
+ }
+ 
+ priv fn bi_unit_place(mut vm: Vm, move unit: UnitMade, source: str, file: str, kind: u8) -> (u32, str) {
+     let UnitMade { program, lexical, has_await, json } = move unit
+     // The enclosing function that never runs is the first, and the unit itself the second.
+     let proto = vm_merge_module_program(mut vm, move program, file, source) + 1
++    (bi_unit_closure(mut vm, proto, lexical, has_await, kind), json)
++}
++
++/// The function of a unit, with new cells.
++priv fn bi_unit_closure(mut vm: Vm, proto: u32, lexical: Vec<bool>, has_await: bool, kind: u8) -> u32 {
+     let parent = if kind != UNIT_MODULE { vm.protos.function_proto } else if has_await { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
+     let id = heap_alloc_closure(mut vm.heap, parent.to_i32(), proto)
+     let at = heap_closure_own(mut vm.heap, id)
+@@ -241,7 +294,7 @@ priv fn bi_unit_place(mut vm: Vm, move unit: UnitMade, source: str, file: str, k
+         let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, (if has_await { vm.protos.async_gen_proto } else { vm.protos.gen_proto }).to_i32(), 0u32)
+         obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
+     }
+-    (id, json)
++    id
+ }
+ 
+ /// `eval(source)`, which here never sees the names around the call: only the global ones.
+diff --git a/pkg/bless/src/lib/handle.blood b/pkg/bless/src/lib/handle.blood
+index 1a022d5..987e1d7 100644
+--- a/pkg/bless/src/lib/handle.blood
++++ b/pkg/bless/src/lib/handle.blood
+@@ -109,7 +109,8 @@ priv fn handle_new(mut vm: Vm, fd: Slot, owner: Slot) -> Option<Slot> needs { Js
+     for field in [HANDLE_READS, HANDLE_SECURE, HANDLE_FLUSHES] { fields[field] = SLOT_FALSE }
+     fields[HANDLE_AWAITED] = SLOT_TRUE
+     for field in [HANDLE_WATCHED, HANDLE_BYTES_READ, HANDLE_BYTES_WRITTEN, HANDLE_TIMEOUT, HANDLE_SIZE] { fields[field] = val_int(0) }
+-    fields[HANDLE_USED_AT] = val_num(vm_now_ms().to_f64())
++    // `handle_set_timeout` looks at the clock, and before that nobody asks.
++    fields[HANDLE_USED_AT] = val_int(0)
+     let made = js_new(mut vm, CLASS_HANDLE, false, fields)?
+     js_set_field(mut vm, listener_at(vm, made), HANDLE_READY, js_closure(mut vm, "", net_data(NET_READY, 0), [made], 2u8))
+     .Some(made)
 diff --git a/pkg/bless/src/lib/path.blood b/pkg/bless/src/lib/path.blood
 index 18d219a..e7ef1ab 100644
 --- a/pkg/bless/src/lib/path.blood
@@ -13,16 +130,43 @@ index 18d219a..e7ef1ab 100644
      let is_root = texts[0] == "" || ops_strict_eq(vm, values[0], values[1])
      lib_string(mut vm, "${dir}${if dir == "" || is_root { "" } else if is_win { "\\" } else { "/" }}${base}")
  }
+diff --git a/pkg/bless/src/lib/timers.blood b/pkg/bless/src/lib/timers.blood
+index c9f7b23..6141b84 100644
+--- a/pkg/bless/src/lib/timers.blood
++++ b/pkg/bless/src/lib/timers.blood
+@@ -10,7 +10,6 @@ priv const TIMER_REPEATS: u64 = 4
+ priv const TIMER_CONTEXT: u64 = 5
+ priv const TIMER_IS_AWAITED: u64 = 6
+ priv const TIMER_IS_OVER: u64 = 7
+-priv const TIMER_STARTED: u64 = 8
+ 
+ // An interval as an iterator.
+ priv const TICKS_OPTIONS: u64 = 0
+@@ -163,7 +162,6 @@ priv fn timer_table(mut vm: Vm) -> u32 { vm.heap.objs[val_as_id(js_kept(mut vm,
+ priv fn timer_wait(mut vm: Vm, timer: Slot) -> bool needs { Js } {
+     let at = timer_at(vm, timer)
+     let id = js_field(mut vm, at, TIMER_ID)
+-    js_set_field(mut vm, at, TIMER_STARTED, val_num(vm_now_ms().to_f64()))
+     omap_heap_set(mut vm.heap, timer_table(mut vm), vm.strs, id, timer)
+     let host = js_kept(mut vm, "timers host")
+     let _ = js_call(mut vm, js_own(mut vm, host, "timer") ?? SLOT_UNDEF, SLOT_UNDEF, [id, js_field(mut vm, at, TIMER_MS)]) ?? return false
 diff --git a/pkg/bless/src/runtime.blood b/pkg/bless/src/runtime.blood
-index 3914b00..00da632 100644
+index 3914b00..13a4964 100644
 --- a/pkg/bless/src/runtime.blood
 +++ b/pkg/bless/src/runtime.blood
-@@ -570,6 +570,12 @@ pub fn rt_fork(rt: Runtime, seed: u64) -> Runtime {
+@@ -570,6 +570,19 @@ pub fn rt_fork(rt: Runtime, seed: u64) -> Runtime {
      copy
  }
  
 +/// The state of `Math.random`: it changes when a program looks at it.
 +pub fn rt_random_state(rt: Runtime) -> u64 { rt.active_vm.rng_state }
++
++/// Whether a promise was rejected that nobody has listened to, and that `__ps_rejections` has not told of.
++pub fn rt_has_rejections(mut rt: Runtime) -> bool {
++    for id in rt.active_vm.rejections { if !rt.active_vm.heap.promises[rt.active_vm.heap.objs[id].payload].handled { return true } }
++    rt.active_vm.rejections = []
++    false
++}
 +
 +/// How many functions the program has. It grows when the program compiles more code.
 +pub fn rt_program_size(rt: Runtime) -> u64 { rt.active_vm.program.protos.len() }
@@ -30,11 +174,34 @@ index 3914b00..00da632 100644
  /// Calls the exported function `name` of the active session with the JSON array `args_json`.
  /// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
  /// host can keep working in it.
+diff --git a/pkg/bless/src/vm.blood b/pkg/bless/src/vm.blood
+index 2c3a5bb..98053dd 100644
+--- a/pkg/bless/src/vm.blood
++++ b/pkg/bless/src/vm.blood
+@@ -397,6 +397,9 @@ priv struct Vm {
+     allows_units: bool
+     /// Promises that were rejected while nobody listened, for a runtime that allows units.
+     rejections: Vec<u32>
++    /// The units compiled since `rt_ready_units`, and those that it compiled ahead.
++    late_units: Vec<LateUnit>
++    ready_units: Vec<ReadyUnit>
+     /// Asked for the value of `stack` with the error and its text, if a loader has set it.
+     stack_hook: Slot
+     wasm_trace: str = ""
+@@ -705,6 +708,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
+         napi: napi_state_new()
+         allows_units: false
+         rejections: []
++        late_units: []
++        ready_units: []
+         stack_hook: SLOT_UNDEF
+         re_cache: []
+         re_cache_bytes: 0u64
 diff --git a/pkg/embed/main.blood b/pkg/embed/main.blood
-index 6916c42..d647d68 100644
+index 6916c42..55fcc2f 100644
 --- a/pkg/embed/main.blood
 +++ b/pkg/embed/main.blood
-@@ -44,12 +44,18 @@ pub fn main() -> u8 {
+@@ -44,12 +44,20 @@ pub fn main() -> u8 {
              for name in args[1..args.len()] { runtime = "${runtime}${script(if name.ends_with("library") { "js/${name}.js" } else { "js/${name}.ts" })?}\n" }
              let out = "/// Written by scripts/js.sh. Do not edit.\nnamespace ${args[0]}\n\n"
              out = "${out}${constant("RUNTIME", bless.pack_session("const __runtime = (() => {\n${runtime}\nreturn _entry;\n})();\n__runtime;"))?}"
@@ -48,9 +215,11 @@ index 6916c42..d647d68 100644
 +            for (module, given) in modules()? {
 +                let file = given.clone()
 +                if args[0] == "rewound" {
-+                    // Only what works in a world, which has no sockets, processes or terminals.
-+                    if module == "node:fs" || module == "node:fs/promises" { file = "js/guest/rewound_fs${if module == "node:fs" { "" } else { "_promises" }}.ts" }
-+                    else if given.contains("/command/") && module != "node:console" && module != "node:module" || module == "node:zlib" { continue }
++                    // A world has its own disk and network, and no processes or terminals.
++                    let own = match module { "node:fs" => "fs", "node:fs/promises" => "fs_promises", "node:dns" => "dns", "node:dns/promises" => "dns_promises", "node:tty" => "tty", "node:internal/network" => "network", _ => "" }
++                    let is_same = match module { "node:console" | "node:module" | "node:net" | "node:tls" | "node:http" | "node:https" => true, _ => false }
++                    if own != "" { file = "js/guest/rewound_${own}.ts" }
++                    else if given.contains("/command/") && !is_same || module == "node:zlib" { continue }
 +                }
                  out = "${out}${constant(constant_name(module), bless.pack_module(script(file)?, module))?}"
                  table = "${table}    if name == \"${module}\" { return .Some(${constant_name(module)}) }\n"

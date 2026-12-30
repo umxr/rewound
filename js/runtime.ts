@@ -1,5 +1,5 @@
-// What a program in the world sees, beside the web's own names: `fetch` that crosses the simulated network, `node:fs/promises` on
-// a simulated disk, the module `rewound`, and packages. engine.blood calls `_entry`, and `__rewound` asks the world.
+// What a program in the world sees, beside the web's own names: `fetch` and `node:http` that cross the simulated network (js/net.ts),
+// `node:fs/promises` on a simulated disk, the module `rewound`, and packages. engine.blood calls `_entry`, and `__rewound` asks the world.
 
 declare function __rewound(op: string, id: number, args: string): void;
 
@@ -15,19 +15,36 @@ const _ask = (op: string, ...args: unknown[]): Promise<any> => new Promise((reso
   __rewound(op, _lastAsk, JSON.stringify(args));
 });
 
+const _failed = (cause: Error): Error => Object.assign(new TypeError("fetch failed"), { cause });
 const _simFetch = async (input: unknown, init?: unknown): Promise<any> => {
   const request = new _Request(input, init);
   const signal = request.signal;
   if (signal?.aborted) throw signal.reason;
-  const body = await request.text();
-  const sent = _ask("http", request.method, request.url, [...request.headers], body);
-  const id = _lastAsk;
-  const answer = await (signal ? Promise.race([sent, new Promise((_, reject) => signal.addEventListener("abort", () => {
-    if (_waiting.delete(id)) __rewound("leave", id, "[]");
-    reject(signal.reason);
-  }, { once: true }))]) : sent);
-  const [status, headers, text] = answer as [number, [string, string][], string];
-  return new _Response(status === 204 || status === 304 ? null : text, { status, headers });
+  let { method, url } = request, headers: [string, string][] = [...request.headers], body = await request.text();
+  for (let hops = 0; ; hops++) {
+    const sent = _ask("http", method, url, headers, body);
+    const id = _lastAsk;
+    const answer = await (signal ? Promise.race([sent, new Promise((_, reject) => signal.addEventListener("abort", () => {
+      if (_waiting.delete(id)) __rewound("leave", id, "[]");
+      reject(signal.reason);
+    }, { once: true }))]) : sent);
+    const [status, given, text] = answer as [number, [string, string][], string];
+    const to = [301, 302, 303, 307, 308].includes(status) && request.redirect !== "manual" ? given.find(([name]) => name.toLowerCase() === "location")?.[1] : undefined;
+    if (to === undefined) {
+      const response = new _Response([101, 204, 205, 304].includes(status) ? null : text, { status, headers: given });
+      return Object.defineProperties(response, { url: { value: url.split("#")[0], configurable: true }, redirected: { value: hops > 0, configurable: true } });
+    }
+    if (request.redirect === "error") throw _failed(new Error("unexpected redirect"));
+    if (hops === 20) throw _failed(new Error("redirect count exceeded"));
+    // What the web's rules say of a request that is sent on.
+    const next = new URL(to, url), drops = next.origin === new URL(url).origin ? [] : ["authorization", "proxy-authorization", "cookie", "host"];
+    if ((status === 301 || status === 302) && method === "POST" || status === 303 && method !== "GET" && method !== "HEAD") {
+      method = "GET"; body = "";
+      drops.push("content-encoding", "content-language", "content-location", "content-type", "content-length");
+    }
+    headers = headers.filter(([name]) => !drops.includes(name.toLowerCase()));
+    url = next.href;
+  }
 };
 
 const _text = (data: unknown): string => typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array);
@@ -49,31 +66,53 @@ const _rewound: Record<string, unknown> = {
 };
 
 // For js/fs*.ts and for the package `rewound`, see drive.blood.
-Object.defineProperty(globalThis, Symbol.for("rewound"), { value: { files: _files, ..._rewound } });
+Object.defineProperty(globalThis, Symbol.for("rewound"), { value: { files: _files, net: { net: _net, process: _process_call, watch: _watch, unwatch: (fd: number) => { _watched.delete(fd); }, find: _lookup }, ..._rewound } });
 
 /// Node's loader: it finds a file as Node does, and asks engine.blood for its text.
 const _loader = __ps_lib("command/load") as {
   setMainPath: (path: string) => void; fileModule: (path: string, query: string, isJson: boolean) => ModuleRecord; builtinExports: (name: string) => any;
-  pushCondition: (name: string) => void;
 };
-// Many packages have a build that uses `fetch` in place of Node's sockets. There are no sockets here.
-for (const name of ["workerd", "worker"]) _loader.pushCondition(name);
 let _program: any, _process: any;
 
 const _why = (e: unknown): string => e instanceof Error ? `${e.name}: ${e.message}` : String(e);
 
 // The loader makes URLs of paths, for which `url` needs the current directory from `path`.
 for (const name of ["path", "url"]) _loader.builtinExports(name);
-const { setImmediate: _setImmediate, clearImmediate: _clearImmediate } = _loader.builtinExports("timers");
+const _timers = _loader.builtinExports("timers");
 _process = _loader.builtinExports("process");
 _defineGlobals({
+  Buffer: _loader.builtinExports("buffer").Buffer,
   console, navigator: _navigator, Request: _Request, Response: _Response, fetch: _simFetch,
-  process: _process, global: globalThis, setImmediate: _setImmediate, clearImmediate: _clearImmediate,
+  process: _process, global: globalThis,
+  ...Object.fromEntries(["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate"].map((name) => [name, _timers[name]])),
 });
+// Packages look at these to know that they run in Node.
+for (const [of, tag] of [[globalThis, "global"], [_process, "process"]]) Object.defineProperty(of, Symbol.toStringTag, { value: tag, configurable: true });
+// The world does not go on for a timer that the program does not wait for either.
+_timerHost.ref = (id, isAwaited) => { __rewound("ref", id, JSON.stringify([isAwaited])); };
+
+let _isOver = false;
+/// The process ends. What it asks for after that never leaves it.
+const _exit = (code: unknown, why: string): void => {
+  if (_isOver) return;
+  _isOver = true;
+  const number = Number(code ?? _process.exitCode ?? 0) & 255;
+  try { _process.emit("exit", number); } catch {}
+  __rewound("exit", 0, JSON.stringify([number, why]));
+};
+_process.exit = (code?: unknown): never => { _exit(code, `process.exit(${code ?? ""})`); throw new Error("The process has ended."); };
+/// An error that nobody handled ends the process, unless the program listens for that.
+const _fatal = (error: unknown, origin: string): void => {
+  if (_isOver) return;
+  try { if (_process.emit("uncaughtException", error, origin)) return; } catch (e) { error = e; }
+  _exit(1, `${origin === "unhandledRejection" ? "nobody handled the rejection " : "nobody caught "}${_why(error)}`);
+};
+
 /// Each answers with a promise, because everything that waits for one then runs before the world goes on.
 const _entry = {
   boot: async (name: string, file: string, env: Record<string, string>) => {
     void (async () => {
+      _ownName = name;
       Object.assign(_process.env, env);
       _loader.setMainPath(file);
       const main = _loader.fileModule(file, "", false);
@@ -85,12 +124,18 @@ const _entry = {
   },
   request: async (exchange: number, method: string, url: string, headers: [string, string][], body: string) => {
     void (async () => {
+      const at = new URL(url), door = _doorFor(at);
+      if (door) return _knock(door, method, at, headers, body);
       const handler = _program?.fetch ? _program.fetch.bind(_program) : _program;
-      if (typeof handler !== "function") throw new Error("no handler: export default { fetch(request) {} }");
+      if (typeof handler !== "function") throw Object.assign(new Error("Nothing listens here: neither a server nor export default { fetch(request) {} }"), { code: "ECONNREFUSED" });
       const response = await handler(new _Request(url, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : body }), _process.env, { waitUntil: () => {}, passThroughOnException: () => {} });
       return [response.status, [...response.headers], await response.text()];
-    })().catch((e) => { console.error(_why(e)); return [500, [], "Internal Server Error"]; })
-      .then((answer) => { __rewound("reply", exchange, JSON.stringify(answer)); });
+    })().then((answer) => { __rewound("reply", exchange, JSON.stringify(answer)); }, (e) => {
+      // A server that closes the connection has given its answer. A handler that throws has not, so whoever runs it does.
+      if (String(e?.code).startsWith("ECONN")) { __rewound("hangup", exchange, JSON.stringify([e.code])); return; }
+      console.error(_why(e));
+      __rewound("reply", exchange, JSON.stringify([500, [], "Internal Server Error"]));
+    });
   },
   answer: async (id: number, isOk: boolean, value: any) => {
     const waiting = _waiting.get(id);
@@ -99,9 +144,14 @@ const _entry = {
     if (isOk) { waiting[0](value); return; }
     const [code, message] = value as [string, string];
     const cause = Object.assign(new Error(message), { code });
-    waiting[1](code.startsWith("E") && !code.startsWith("ECONN") ? cause : Object.assign(new TypeError("fetch failed"), { cause }));
+    // The other codes are those of the disk.
+    waiting[1](code.startsWith("ECONN") || code === "ENOTFOUND" ? _failed(cause) : cause);
   },
-  timer: async (id: number) => { try { _fireTimer({ id }); } catch (e) { reportError(e); } },
+  timer: async (id: number) => { try { _fireTimer({ id }); } catch (e) { _fatal(e, "uncaughtException"); } },
   end: async () => { for (const run of _atEnd) await run(); },
-  settle: async () => { for (const [, reason] of (globalThis as any).__ps_rejections?.() ?? []) console.error(`Unhandled rejection: ${_why(reason)}`); },
+  settle: async () => {
+    for (const [promise, reason] of (globalThis as any).__ps_rejections()) {
+      try { if (!_isOver && !_process.emit("unhandledRejection", reason, promise)) _fatal(reason, "unhandledRejection"); } catch (e) { _fatal(e, "uncaughtException"); }
+    }
+  },
 };

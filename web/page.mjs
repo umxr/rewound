@@ -1,16 +1,20 @@
 /// The page: a run as a strip of paper, and the ways to change it. All that a run needs is in the address, after the `#`.
-import { packagesFor } from './packages.mjs';
+import { EXPRESS_4, EXPRESS_5 } from './locks.mjs';
+import { imported, packagesFor, toLock } from './packages.mjs';
 
 const $ = (id) => document.getElementById(id);
-/// The worlds that a shop can be in. `npm` has the versions of the packages that its handlers were written for.
+/// The worlds that a shop can be in. `npm` has the versions of the packages that its handlers were written for, and `calm` says what
+/// happens without a fault. If the shop `crashes`, its process can die at any step.
 const WORLDS = {
-  shop: { name: 'A paid order', nodes: ['payments', 'shop', 'warehouse'], files: { payments: 'demo/payments', warehouse: 'demo/warehouse' }, npm: '', env: {} },
-  stripe: { name: 'One order, one charge', nodes: ['queue', 'shop', 'api.stripe.com'], files: { queue: 'stripe/queue', 'api.stripe.com': 'stripe/stripe-api' }, npm: 'stripe@23.4.0,zod@4.6.7', env: { STRIPE_KEY: 'sk_test_not_a_real_key' } },
+  shop: { name: 'A paid order', nodes: ['payments', 'shop', 'warehouse'], files: { payments: 'demo/payments', warehouse: 'demo/warehouse' }, npm: '', env: {}, crashes: true, calm: 'the order goes through once and everybody is happy' },
+  stripe: { name: 'One order, one charge', nodes: ['queue', 'shop', 'api.stripe.com'], files: { queue: 'stripe/queue', 'api.stripe.com': 'stripe/stripe-api' }, npm: 'stripe@23.4.0,zod@4.6.7', env: { STRIPE_KEY: 'sk_test_not_a_real_key' }, crashes: true, calm: 'the customer pays once and everybody is happy' },
+  signup: { name: 'One customer, one welcome', nodes: ['website', 'shop', 'mail'], files: { website: 'express/website', mail: 'express/mail' }, npm: EXPRESS_4, env: {}, crashes: false, calm: 'the customer gets one email and everybody is happy' },
 };
-/// The handlers, each with its world and its file.
+/// The handlers, each with its world, its file, and its packages if they are not those of the world.
 const VERSIONS = {
   shop: ['shop', 'demo/shop'], 'shop-write-first': ['shop', 'demo/shop-write-first'], 'shop-key': ['shop', 'demo/shop-key'],
   stripe: ['stripe', 'stripe/shop'], 'stripe-key': ['stripe', 'stripe/shop-key'],
+  'express-4': ['signup', 'express/shop'], 'express-5': ['signup', 'express/shop', EXPRESS_5],
 };
 const MOST_WORLDS = 10_000, BATCH = 250;
 /// How long a program may keep the worker busy before the page ends it.
@@ -65,9 +69,11 @@ const ask = async (question) => {
   const given = scenario(), text = source();
   const isMine = version === 'mine';
   $('packages').textContent = 'Getting packages from npm…';
-  const { files, lock } = await packagesFor(text, isMine ? npm : WORLDS[place].npm).catch((e) => { $('packages').textContent = ''; throw e; });
+  const { files, lock } = await packagesFor(text, isMine ? npm : lockOf(version)).catch((e) => { $('packages').textContent = ''; throw e; });
   if (isMine && version === 'mine' && text === mine && npm !== lock) { npm = lock; history.replaceState(null, '', await address()); }
-  $('packages').textContent = lock && `With ${lock.replaceAll('@', ' ').replace(/(^|[,/]) /g, '$1@').split(',').join(', ')} from npm.`;
+  // Those that it names itself, and how many these need.
+  const all = toLock(lock), own = imported(text).filter((name) => all.has(name)).map((name) => `${name} ${all.get(name)}`), others = all.size - own.length;
+  $('packages').textContent = lock && `With ${own.join(', ')}${others ? ` and ${others} package${others > 1 ? 's' : ''} that ${own.length > 1 ? 'they need' : 'it needs'}` : ''} from npm.`;
   return tell({ scenario: { ...given, files }, key: JSON.stringify([given, lock]), ...question });
 };
 const tell = (question) => new Promise((resolve, reject) => {
@@ -76,9 +82,10 @@ const tell = (question) => new Promise((resolve, reject) => {
   worker.postMessage({ id, ...question });
 });
 const source = () => version === 'mine' ? mine : code[VERSIONS[version][1]];
+const lockOf = (version) => VERSIONS[version][2] ?? WORLDS[VERSIONS[version][0]].npm;
 const nodes = () => WORLDS[place].nodes;
 const textOf = (name) => name === 'shop' ? source() : code[WORLDS[place].files[name]];
-const scenario = () => ({ name: WORLDS[place].name, faults: 3, until_ms: 600_000, nodes: nodes().map((name) => ({ name, code: textOf(name), crashes: name === 'shop', env: name === 'shop' ? WORLDS[place].env : {} })) });
+const scenario = () => ({ name: WORLDS[place].name, faults: 3, until_ms: 600_000, nodes: nodes().map((name) => ({ name, code: textOf(name), crashes: name === 'shop' && WORLDS[place].crashes, env: name === 'shop' ? WORLDS[place].env : {} })) });
 /// `stripe` for `api.stripe.com`.
 const short = (name) => name.split('.').at(-2) ?? name;
 
@@ -87,13 +94,15 @@ const drawn = (tag, props) => { const e = document.createElementNS('http://www.w
 
 const seconds = (us) => (us / 1e6).toFixed(3);
 const span = (us) => us >= 60e6 ? `${Math.round(us / 60e6)} min` : us >= 1e6 ? `${+(us / 1e6).toFixed(1)} s` : `${Math.round(us / 1000)} ms`;
+/// Whether a process ended by an error, and not because it wanted to.
+const hasFailed = (s) => s.kind === 'exit' && s.text.startsWith('nobody');
 const sentence = (s) => ({
   send: `asks ${short(s.peer)}: ${s.text}`, receive: `gets ${s.text}`, answer: `answers ${s.text}`, got: `hears ${s.text} from ${short(s.peer)}`,
   leave: `stops waiting for ${short(s.peer)}`, failed: `has no answer from ${short(s.peer)}: ${s.text}`,
   crash: s.text.includes('power') ? 'loses power' : 'dies', lost: `sends ${s.text.replace(' gets lost', ', which gets lost')}`,
-  read: s.text.replace(/^(read|list)/, '$1s'), write: s.text.replace(/^(\w+)/, '$1s'), log: `logs ${s.text}`, broken: `sees: ${s.text}`,
+  read: s.text.replace(/^(read|list)/, '$1s'), write: s.text.replace(/^(\w+)/, '$1s'), log: `logs ${s.text}`, exit: `${hasFailed(s) ? 'dies' : 'ends'}: ${s.text}`, broken: `sees: ${s.text}`,
 })[s.kind] ?? s.text;
-const isFault = (s) => ['crash', 'lost', 'broken'].includes(s.kind) || s.chances.some((c) => c.value > 0);
+const isFault = (s) => ['crash', 'lost', 'broken'].includes(s.kind) || hasFailed(s) || s.chances.some((c) => c.value > 0);
 
 /// What a fault would do, in words, for each value it can have.
 const choices = (c) => {
@@ -105,7 +114,7 @@ const choices = (c) => {
 
 const describe = (list) => {
   if (!list.length && run.broken) return 'No fault was needed for that.';
-  if (!list.length) return 'Without a fault, the order goes through once and everybody is happy. Pick a step with a red ring and break something, or let the machine look.';
+  if (!list.length) return `Without a fault, ${WORLDS[place].calm}. Pick a step with a red ring and break something, or let the machine look.`;
   const words = list.map((f) => {
     const [kind, where] = f.site.split(':'), [from, to] = where.split('>').map(short);
     if (kind === 'crash') return f.value === 1 ? `the ${where} process died` : `the ${where} lost power`;
@@ -142,13 +151,13 @@ const draw = () => {
   const lines = [];
   for (const name of nodes()) {
     // The life of a process, with a gap where it was dead.
-    let from = 0;
+    let from = 0, isDead = false;
     run.steps.forEach((s, i) => {
       if (s.node !== name) return;
-      if (s.kind === 'crash') { lines.push(drawn('line', { class: 'life', x1: x(name), x2: x(name), y1: from, y2: y[i] })); from = y[i]; }
-      if (s.kind === 'boot') { lines.push(drawn('line', { class: 'dead', x1: x(name), x2: x(name), y1: from, y2: y[i] })); from = y[i]; }
+      if (s.kind === 'crash' || s.kind === 'exit') { isDead = true; lines.push(drawn('line', { class: 'life', x1: x(name), x2: x(name), y1: from, y2: y[i] })); from = y[i]; }
+      if (s.kind === 'boot') { isDead = false; lines.push(drawn('line', { class: 'dead', x1: x(name), x2: x(name), y1: from, y2: y[i] })); from = y[i]; }
     });
-    lines.push(drawn('line', { class: 'life', x1: x(name), x2: x(name), y1: from, y2: height }));
+    if (!isDead) lines.push(drawn('line', { class: 'life', x1: x(name), x2: x(name), y1: from, y2: height }));
   }
   const cross = (cx, cy, r = 6) => drawn('path', { class: 'mark', d: `M${cx - r} ${cy - r}l${2 * r} ${2 * r}m0 ${-2 * r}l${-2 * r} ${2 * r}` });
   run.steps.forEach((s, i) => {
@@ -168,7 +177,7 @@ const draw = () => {
         lines.push(drawn('path', { class: late ? 'fault' : '', d: [-.45, .45].map((a) => `M${tip}L${tip[0] - 8 * Math.cos(angle + a)} ${tip[1] - 8 * Math.sin(angle + a)}`).join('') }));
       }
     }
-    if (s.kind === 'crash' || s.kind === 'broken') lines.push(cross(x(s.node), y[i])); else lines.push(drawn('circle', { cx: x(s.node), cy: y[i], r: 3 }));
+    if (s.kind === 'crash' || s.kind === 'broken' || hasFailed(s)) lines.push(cross(x(s.node), y[i])); else lines.push(drawn('circle', { cx: x(s.node), cy: y[i], r: 3 }));
   });
   $('lines').setAttribute('width', lane * nodes().length);
   $('lines').setAttribute('height', height);
@@ -266,6 +275,8 @@ $('share').onclick = async () => {
 $('version').onchange = () => { version = $('version').value; place = VERSIONS[version]?.[0] ?? place; forget(); show(); faults = []; at = Infinity; void go(); };
 let typing;
 $('source').oninput = () => {
+  // A handler that somebody changes keeps the packages that it had.
+  if (version !== 'mine') npm = lockOf(version);
   mine = $('source').value;
   version = 'mine';
   $('version').querySelector('[value=mine]').hidden = false;

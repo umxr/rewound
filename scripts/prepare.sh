@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetches Bless, the JavaScript engine, at a fixed commit, and compiles js/runtime.ts into runtime.blood.
+# Fetches Bless, the JavaScript engine, at a fixed commit, and compiles js/ into runtime.blood.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 commit=bc4b1bb7b1926b77da3834aee098c25807d13c5f
@@ -21,9 +21,7 @@ mkdir -p build
 sed -e 's/^namespace command$/namespace rewound.modules/' -e 's/std\.sys\.Fs\.stat_follow_os(std\.path\.OsPath\.from_str(path))/rewound.Drive.stat(path)/' -e 's/std\.sys\.Fs/rewound.Drive/g' \
     vendor/bless/pkg/command/resolve.blood >build/modules.txt
 cmp -s build/modules.txt modules.blood || cp build/modules.txt modules.blood
-cp js/runtime.ts vendor/bless/js/guest/rewound.ts
-cp js/fs.ts vendor/bless/js/guest/rewound_fs.ts
-cp js/fs_promises.ts vendor/bless/js/guest/rewound_fs_promises.ts
+for file in js/*.ts; do cp "$file" "vendor/bless/js/guest/rewound_$(basename "$file")"; done
 blood build embed.main -o build/embed >/dev/null
-(cd vendor/bless && ../../build/embed rewound web clone base streams form global names command/graph guest/rewound) >build/runtime.txt
+(cd vendor/bless && ../../build/embed rewound web clone base streams form global names command/graph guest/rewound_net guest/rewound_stack guest/rewound_runtime) >build/runtime.txt
 cmp -s build/runtime.txt runtime.blood || cp build/runtime.txt runtime.blood
