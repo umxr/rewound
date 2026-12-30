@@ -6,12 +6,14 @@ priv struct Ask { op: str, id: u64, args: str }
 
 /// What the engine and the world share while a program runs.
 priv struct Desk {
-    /// An answer until the engine fetches it.
+    /// An answer until the engine fetches it, and whether it is bytes and not JSON.
     reply: str
+    is_bytes: bool
     now_us: u64
     random: u64
     asks: Vec<Ask>
     digests: crypto.Md5Table
+    packages: rewound.modules.Packages
 }
 
 priv const FN_WORLD: u64 = 1
@@ -20,10 +22,14 @@ priv const FN_RANDOM: u64 = 3
 priv const FN_CRYPTO: u64 = 4
 priv const FN_LOG: u64 = 5
 priv const FN_TIMER: u64 = 6
+priv const FN_MODULE: u64 = 7
+priv const FN_FILE: u64 = 8
+priv const FN_SYSTEM: u64 = 9
 
 /// Bless never calls a function below 4096 as a pointer: `Inside.invoke` tells them apart by `user_data`.
 priv const HOST_CB: u64 = 4096
 priv const CB_REPLY: i64 = -102
+priv const CB_BYTES: i64 = -103
 
 /// 2026-01-01T00:00:00Z. Every world starts then.
 priv const EPOCH_MS: u64 = 1_767_225_600_000
@@ -50,12 +56,50 @@ priv fn json_list(text: str) -> Vec<std.json.Value> {
     out
 }
 
-priv fn Desk.call(mut d: Desk, op: u64, args_json: str, lent: [u8]) -> str {
+priv fn list_at(args: [std.json.Value], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if i < args.len() { for at in 0..args[i].len() { if args[i].at_view(at) is .Some(v) { out.push(v.as_str() ?? "") } } }
+    out
+}
+
+/// Finds modules on the drive, and gives the text of those of Node.
+priv fn Desk.module(mut d: Desk, args: [std.json.Value]) -> str needs { Drive } fails { rewound.modules.Unresolved } {
+    let op = text_at(args, 0)
+    let first = text_at(args, 1)
+    if op == "resolve" {
+        let is_import = args.len() > 3 && (args[3].as_bool() ?? false)
+        return std.json.encode<str>(d.packages.resolve(rewound.modules.Query { specifier: first, from: text_at(args, 2), is_import, conditions: list_at(args, 4), extensions: list_at(args, 5) })?)
+    }
+    if op == "format" { return std.json.encode<str>(d.packages.format(first)?) }
+    if op == "strip" || op == "transform" {
+        return match bless.ps_strip_types(first) {
+            .Ok(text) => std.json.encode<str>(text),
+            .Err(message) => fail rewound.modules.Unresolved { code: "ERR_INVALID_TYPESCRIPT_SYNTAX", message },
+        }
+    }
+    if compiled_module(first) is .Some(text) { d.is_bytes = true; return text }
+    "null"
+}
+
+priv fn Desk.call(mut d: Desk, op: u64, args_json: str, lent: [u8]) -> str needs { Drive } {
+    d.is_bytes = false
     if op == FN_HOLD { return "null" }
     let args = json_list(args_json)
     if op == FN_LOG { d.asks.push(Ask { op: "log", id: 0, args: args_json.clone() }); return "null" }
     if op == FN_TIMER { d.asks.push(Ask { op: "timer", id: u64_at(args, 0), args: args_json.clone() }); return "null" }
     if op == FN_WORLD { d.asks.push(Ask { op: text_at(args, 0), id: u64_at(args, 1), args: text_at(args, 2) }); return "null" }
+    if op == FN_MODULE {
+        return try { d.module(args)? } catch {
+            rewound.modules.Unresolved { code, message } => "{\"code\":\"${code}\",\"message\":${std.json.encode<str>(message)}}"
+        }
+    }
+    if op == FN_FILE {
+        // The loader reads code, and nothing else here has files.
+        let found: Option<str> = if text_at(args, 1) == "read" { try Drive.read_text(text_at(args, 2)) } else { .None }
+        if found is .Some(text) { d.is_bytes = true; return text }
+        return "{\"code\":\"ENOENT\"}"
+    }
+    if op == FN_SYSTEM { return if text_at(args, 0) == "hostname" { "\"world\"" } else { "null" } }
     if op == FN_RANDOM {
         let bytes: Vec<u8> = []
         for _ in 0..u64_at(args, 0) {
@@ -70,10 +114,14 @@ priv fn Desk.call(mut d: Desk, op: u64, args_json: str, lent: [u8]) -> str {
     if name.starts_with("md5") { crypto.call_md5(mut d.digests, name, rest, lent) ?? "null" } else { crypto.call(name, rest, lent) }
 }
 
-priv layer Inside(desk: std.sync.Shared<std.sync.Mutex<Desk>>): bless.OsAbi needs { bless.OsAbi } {
+priv layer Inside(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>): bless.OsAbi needs { bless.OsAbi } {
     fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], _kind: u32, mut _out_buf: [u8]) -> i64 {
-        std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.reply = d.call(user_data, std.text.from_utf8_lossy(args_json), lent) })
-        CB_REPLY
+        provide { FileDrive(files) } {
+            std.sync.Shared.with_mutex<Desk, i64>(desk, |mut d: Desk| -> i64 {
+                d.reply = d.call(user_data, std.text.from_utf8_lossy(args_json), lent)
+                if d.is_bytes { CB_BYTES } else { CB_REPLY }
+            })
+        }
     }
     fn reply_len() -> i64 { std.sync.Shared.with_mutex<Desk, i64>(desk, |mut d: Desk| -> i64 { d.reply.len().to_i64() }) }
     fn take_reply(mut out_buf: [u8]) -> i64 {
@@ -84,11 +132,11 @@ priv layer Inside(desk: std.sync.Shared<std.sync.Mutex<Desk>>): bless.OsAbi need
 }
 
 priv fn new_desk() -> std.sync.Shared<std.sync.Mutex<Desk>> {
-    std.sync.Shared.new_mutex<Desk>(Desk { reply: "", now_us: 0, random: 1, asks: [], digests: crypto.Md5Table.new() })
+    std.sync.Shared.new_mutex<Desk>(Desk { reply: "", is_bytes: false, now_us: 0, random: 1, asks: [], digests: crypto.Md5Table.new(), packages: rewound.modules.Packages.new(true) })
 }
 
 /// An engine in which js/runtime.ts has run. Programs run in forks of it. `.Err` says why it does not start.
-priv fn new_base(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Result<bless.Runtime, str> {
+priv fn new_engine(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>) -> Result<bless.Runtime, str> {
     provide { WorldClock(desk), bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
         let rt = bless.rt_new()
         let limits = bless.diag_limits_default()
@@ -102,22 +150,56 @@ priv fn new_base(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> Result<bless.Ru
         for (name, arity, id) in [
             ("__rewound", 3u32, FN_WORLD), ("__bless_hold", 1u32, FN_HOLD), ("__bless_random", 1u32, FN_RANDOM),
             ("__bless_crypto", 7u32, FN_CRYPTO), ("__bless_log", 2u32, FN_LOG), ("__bless_timer", 2u32, FN_TIMER),
+            ("__bless_module", 6u32, FN_MODULE), ("__bless_file", 5u32, FN_FILE), ("__bless_system", 3u32, FN_SYSTEM),
         ] {
             bless.rt_register_host_fn(mut rt, name, arity, bless.HOST_FLAG_SYNC, HOST_CB, id)
         }
-        let out = provide { Inside(desk) } { bless.rt_session_start_packed(mut rt, RUNTIME) }
+        let out = provide { Inside(desk, files) } { bless.rt_session_start_packed(mut rt, RUNTIME) }
         if !out.ok { return .Err(out.error.message.clone()) }
-        bless.rt_freeze_strings(mut rt)
         .Ok(move rt)
     }
 }
 
 /// Calls a function of js/runtime.ts, at `now_us`. Returns what the program asked for, and why the call failed if it did.
-priv fn turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut rt: bless.Runtime, now_us: u64, name: str, args: str) -> (Vec<Ask>, Option<str>) {
+priv fn turn(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>, mut rt: bless.Runtime, now_us: u64, name: str, args: str) -> (Vec<Ask>, Option<str>) {
     provide { WorldClock(desk), bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs } {
         std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.now_us = now_us })
-        let out = provide { Inside(desk) } { bless.rt_session_call(mut rt, name, args) }
+        let out = provide { Inside(desk, files) } { bless.rt_session_call(mut rt, name, args) }
         let asks = std.sync.Shared.with_mutex<Desk, Vec<Ask>>(desk, |mut d: Desk| -> Vec<Ask> { std.mem.replace(mut d.asks, []) })
         (move asks, if out.ok { .None } else { .Some(out.error.message.clone()) })
     }
+}
+
+/// A program that has started, to make copies of.
+priv struct Prepared {
+    /// Without its code, so that a copy of it is small.
+    rt: bless.Runtime
+    /// The code, for whichever copy runs now. A copy that compiles more of it keeps it, and then the next gets a copy of `spare`.
+    code: Option<bless.Program>
+    spare: bless.Program
+    size: u64
+    args: str
+    /// Whether a copy is as good as another start: at time 0, for which the program must not have asked for a random number, and
+    /// later, for which it must not have looked at the clock either.
+    is_same_at_first: bool
+    is_same_later: bool
+    /// What came of the start.
+    asks: Vec<Ask>
+    failed: Option<str>
+}
+
+priv fn prepare(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>, engine: bless.Runtime, node: NodeSpec) -> Prepared {
+    let args = "[${std.json.encode<str>(node.name)},${std.json.encode<str>(path_of(node))},${std.json.encode<Map<str, str>>(node.env)}]"
+    std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.random = 1; d.asks = [] })
+    let rt = bless.rt_fork(engine, 1)
+    let before = bless.rt_random_state(rt)
+    let (asks, failed) = turn(desk, files, mut rt, 0, "boot", args)
+    let (random, now_us) = std.sync.Shared.with_mutex<Desk, (u64, u64)>(desk, |mut d: Desk| -> (u64, u64) { (d.random, d.now_us) })
+    let is_same_at_first = random == 1 && bless.rt_random_state(rt) == before
+    let _ = bless.abi_gc_collect(mut rt)
+    bless.rt_freeze_strings(mut rt)
+    let size = bless.rt_program_size(rt)
+    let spare = bless.rt_take_program(mut rt)
+    // The engine itself looks at the clock once, when a call begins.
+    Prepared { rt, code: .Some(spare.clone()), spare, size, args, is_same_at_first, is_same_later: is_same_at_first && now_us <= 1, asks, failed }
 }

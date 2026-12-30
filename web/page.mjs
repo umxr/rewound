@@ -1,15 +1,28 @@
 /// The page: a run as a strip of paper, and the ways to change it. All that a run needs is in the address, after the `#`.
+import { packagesFor } from './packages.mjs';
+
 const $ = (id) => document.getElementById(id);
-const NODES = ['payments', 'shop', 'warehouse'];
-const VERSIONS = ['shop', 'shop-write-first', 'shop-key'];
+/// The worlds that a shop can be in. `npm` has the versions of the packages that its handlers were written for.
+const WORLDS = {
+  shop: { name: 'A paid order', nodes: ['payments', 'shop', 'warehouse'], files: { payments: 'demo/payments', warehouse: 'demo/warehouse' }, npm: '', env: {} },
+  stripe: { name: 'One order, one charge', nodes: ['queue', 'shop', 'api.stripe.com'], files: { queue: 'stripe/queue', 'api.stripe.com': 'stripe/stripe-api' }, npm: 'stripe@23.4.0,zod@4.6.7', env: { STRIPE_KEY: 'sk_test_not_a_real_key' } },
+};
+/// The handlers, each with its world and its file.
+const VERSIONS = {
+  shop: ['shop', 'demo/shop'], 'shop-write-first': ['shop', 'demo/shop-write-first'], 'shop-key': ['shop', 'demo/shop-key'],
+  stripe: ['stripe', 'stripe/shop'], 'stripe-key': ['stripe', 'stripe/shop-key'],
+};
 const MOST_WORLDS = 10_000, BATCH = 250;
 /// How long a program may keep the worker busy before the page ends it.
 const PATIENCE_MS = 10_000;
 
-const code = Object.fromEntries(await Promise.all([...VERSIONS, 'payments', 'warehouse'].map(async (name) => [name, await (await fetch(`demo/${name}.js`)).text()])));
+const texts = [...Object.values(VERSIONS).map(([, path]) => path), ...Object.values(WORLDS).flatMap((w) => Object.values(w.files))];
+const code = Object.fromEntries(await Promise.all(texts.map(async (path) => [path, await (await fetch(`${path}.js`)).text()])));
 
 // What the address says.
-let version = 'shop', mine = '', faults = [];
+let version = 'shop', mine = '', faults = [], place = 'shop';
+/// The packages of the visitor's own handler, with their exact versions.
+let npm = '';
 let run, at = 0, file = 'shop';
 /// The next seed to look at, and the fault lists that were already shown for this handler.
 let seed = 1, shown = new Set();
@@ -28,13 +41,14 @@ const fromText = (text) => [...text.matchAll(/([a-z]+:[^,=]+)\.(\d+)=(\d+)/g)].m
 const readAddress = async () => {
   const given = new URLSearchParams(location.hash.slice(1));
   // An address that says nothing opens the run that this page is about.
-  if (![...given].length) { version = 'shop'; faults = fromText('crash:shop.3=1'); return; }
-  version = VERSIONS.includes(given.get('v')) ? given.get('v') : 'shop';
+  if (![...given].length) { version = place = 'shop'; faults = fromText('crash:shop.3=1'); return; }
+  version = Object.hasOwn(VERSIONS, given.get('v')) ? given.get('v') : 'shop';
+  place = VERSIONS[version][0];
   faults = fromText(given.get('faults') ?? '');
-  if (given.has('code')) { try { mine = await unpack(given.get('code')); version = 'mine'; } catch { version = 'shop'; } }
+  if (given.has('code')) { try { mine = await unpack(given.get('code')); npm = given.get('npm') ?? ''; version = 'mine'; } catch { version = place = 'shop'; } }
 };
 const address = async () => {
-  const out = version === 'mine' ? `code=${await pack(mine)}` : `v=${version}`;
+  const out = version === 'mine' ? `v=${place}&code=${await pack(mine)}${npm && `&npm=${npm}`}` : `v=${version}`;
   return `#${out}&faults=${toText(faults)}`;
 };
 
@@ -47,13 +61,26 @@ const startWorker = () => {
 };
 const endWorker = (why) => { worker.terminate(); const all = [...pending.values()]; pending = new Map(); startWorker(); for (const p of all) { clearTimeout(p.timer); p.reject(new Error(why)); } };
 startWorker();
-const ask = (question) => new Promise((resolve, reject) => {
+const ask = async (question) => {
+  const given = scenario(), text = source();
+  const isMine = version === 'mine';
+  $('packages').textContent = 'Getting packages from npm…';
+  const { files, lock } = await packagesFor(text, isMine ? npm : WORLDS[place].npm).catch((e) => { $('packages').textContent = ''; throw e; });
+  if (isMine && version === 'mine' && text === mine && npm !== lock) { npm = lock; history.replaceState(null, '', await address()); }
+  $('packages').textContent = lock && `With ${lock.replaceAll('@', ' ').replace(/(^|[,/]) /g, '$1@').split(',').join(', ')} from npm.`;
+  return tell({ scenario: { ...given, files }, key: JSON.stringify([given, lock]), ...question });
+};
+const tell = (question) => new Promise((resolve, reject) => {
   const id = ++last;
   pending.set(id, { resolve, reject, timer: setTimeout(() => endWorker('The program does not stop.'), PATIENCE_MS + (last === 1 ? 30_000 : 0)) });
-  worker.postMessage({ id, scenario: scenario(), ...question });
+  worker.postMessage({ id, ...question });
 });
-const source = () => version === 'mine' ? mine : code[version];
-const scenario = () => ({ name: 'A paid order', faults: 3, until_ms: 600_000, nodes: NODES.map((name) => ({ name, code: name === 'shop' ? source() : code[name], crashes: name === 'shop' })) });
+const source = () => version === 'mine' ? mine : code[VERSIONS[version][1]];
+const nodes = () => WORLDS[place].nodes;
+const textOf = (name) => name === 'shop' ? source() : code[WORLDS[place].files[name]];
+const scenario = () => ({ name: WORLDS[place].name, faults: 3, until_ms: 600_000, nodes: nodes().map((name) => ({ name, code: textOf(name), crashes: name === 'shop', env: name === 'shop' ? WORLDS[place].env : {} })) });
+/// `stripe` for `api.stripe.com`.
+const short = (name) => name.split('.').at(-2) ?? name;
 
 const element = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children); return e; };
 const drawn = (tag, props) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(props)) e.setAttribute(k, v); return e; };
@@ -61,8 +88,8 @@ const drawn = (tag, props) => { const e = document.createElementNS('http://www.w
 const seconds = (us) => (us / 1e6).toFixed(3);
 const span = (us) => us >= 60e6 ? `${Math.round(us / 60e6)} min` : us >= 1e6 ? `${+(us / 1e6).toFixed(1)} s` : `${Math.round(us / 1000)} ms`;
 const sentence = (s) => ({
-  send: `asks ${s.peer}: ${s.text}`, receive: `gets ${s.text}`, answer: `answers ${s.text}`, got: `hears ${s.text} from ${s.peer}`,
-  leave: `stops waiting for ${s.peer}`, failed: `has no answer from ${s.peer}: ${s.text}`,
+  send: `asks ${short(s.peer)}: ${s.text}`, receive: `gets ${s.text}`, answer: `answers ${s.text}`, got: `hears ${s.text} from ${short(s.peer)}`,
+  leave: `stops waiting for ${short(s.peer)}`, failed: `has no answer from ${short(s.peer)}: ${s.text}`,
   crash: s.text.includes('power') ? 'loses power' : 'dies', lost: `sends ${s.text.replace(' gets lost', ', which gets lost')}`,
   read: s.text.replace(/^(read|list)/, '$1s'), write: s.text.replace(/^(\w+)/, '$1s'), log: `logs ${s.text}`, broken: `sees: ${s.text}`,
 })[s.kind] ?? s.text;
@@ -78,9 +105,9 @@ const choices = (c) => {
 
 const describe = (list) => {
   if (!list.length && run.broken) return 'No fault was needed for that.';
-  if (!list.length) return 'Without a fault, the order ships once and everybody is happy. Pick a step with a red ring and break something, or let the machine look.';
+  if (!list.length) return 'Without a fault, the order goes through once and everybody is happy. Pick a step with a red ring and break something, or let the machine look.';
   const words = list.map((f) => {
-    const [kind, where] = f.site.split(':'), [from, to] = where.split('>');
+    const [kind, where] = f.site.split(':'), [from, to] = where.split('>').map(short);
     if (kind === 'crash') return f.value === 1 ? `the ${where} process died` : `the ${where} lost power`;
     return kind === 'lose' ? `a message from ${from} to ${to} got lost` : `a message from ${from} to ${to} was late`;
   });
@@ -90,7 +117,7 @@ const describe = (list) => {
 
 const draw = () => {
   document.body.classList.toggle('is-broken', run.broken !== null);
-  const [, name, why] = run.broken?.match(/^(\w+) does not start: ([^]*)/) ?? [];
+  const [, name, why] = run.broken?.match(/^(\S+) does not start: ([^]*)/) ?? [];
   $('verdict').textContent = name ? `The ${name} does not start` : run.broken ? run.broken[0].toUpperCase() + run.broken.slice(1) : 'Nothing broke';
   $('story').textContent = why ?? describe(run.faults);
   $('story').classList.toggle('is-code', why !== undefined);
@@ -98,7 +125,7 @@ const draw = () => {
 
   const css = getComputedStyle(document.documentElement);
   const row = parseInt(css.getPropertyValue('--row')), lane = parseInt(css.getPropertyValue('--lane'));
-  const x = (name) => (NODES.indexOf(name) + .5) * lane;
+  const x = (name) => (nodes().indexOf(name) + .5) * lane;
   const rows = [], y = [];
   let height = 0, before = 0;
   run.steps.forEach((s, i) => {
@@ -106,14 +133,14 @@ const draw = () => {
     before = s.at_us;
     y.push(height + row / 2);
     height += row;
-    const button = element('button', { onclick: () => select(i), className: `${isFault(s) ? 'is-fault' : ''} ${s.chances.length ? 'can-fail' : ''}` }, element('time', { textContent: seconds(s.at_us) }), element('span', {}, element('b', { textContent: s.node }), ` ${sentence(s)}`));
+    const button = element('button', { onclick: () => select(i), className: `${isFault(s) ? 'is-fault' : ''} ${s.chances.length ? 'can-fail' : ''}` }, element('time', { textContent: seconds(s.at_us) }), element('span', {}, element('b', { textContent: short(s.node) }), ` ${sentence(s)}`));
     rows.push(element('li', {}, button));
   });
   $('steps').replaceChildren(...rows);
-  $('lanes').replaceChildren(...NODES.map((name) => element('span', { textContent: name })));
+  $('lanes').replaceChildren(...nodes().map((name) => element('span', { textContent: short(name) })));
 
   const lines = [];
-  for (const name of NODES) {
+  for (const name of nodes()) {
     // The life of a process, with a gap where it was dead.
     let from = 0;
     run.steps.forEach((s, i) => {
@@ -125,7 +152,7 @@ const draw = () => {
   }
   const cross = (cx, cy, r = 6) => drawn('path', { class: 'mark', d: `M${cx - r} ${cy - r}l${2 * r} ${2 * r}m0 ${-2 * r}l${-2 * r} ${2 * r}` });
   run.steps.forEach((s, i) => {
-    const goes = ['send', 'answer', 'lost'].includes(s.kind) && s.peer !== '' && NODES.includes(s.peer);
+    const goes = ['send', 'answer', 'lost'].includes(s.kind) && s.peer !== '' && nodes().includes(s.peer);
     if (goes) {
       const ends = s.kind === 'send' ? ['receive'] : ['got'];
       const to = s.kind === 'lost' ? -1 : run.steps.findIndex((o, j) => j > i && o.message === s.message && ends.includes(o.kind));
@@ -143,7 +170,7 @@ const draw = () => {
     }
     if (s.kind === 'crash' || s.kind === 'broken') lines.push(cross(x(s.node), y[i])); else lines.push(drawn('circle', { cx: x(s.node), cy: y[i], r: 3 }));
   });
-  $('lines').setAttribute('width', lane * NODES.length);
+  $('lines').setAttribute('width', lane * nodes().length);
   $('lines').setAttribute('height', height);
   $('lines').replaceChildren(...lines);
   // Infinity asks for the last fault, or else for the first place that can have one.
@@ -158,7 +185,7 @@ const select = (i, focus = true) => {
   if (focus) buttons[at]?.focus();
   const s = run.steps[at];
   if (!s) return;
-  $('moment').textContent = `At ${seconds(s.at_us)} s, ${s.node} ${sentence(s)}`;
+  $('moment').textContent = `At ${seconds(s.at_us)} s, ${short(s.node)} ${sentence(s)}`;
   const options = s.chances.flatMap((c) => choices(c).map(([value, text]) => {
     const isOn = c.value === value;
     return element('button', { textContent: text, ariaPressed: String(isOn), onclick: () => change(at, c, isOn ? 0 : value) });
@@ -176,8 +203,11 @@ const change = (step, chance, value) => {
 };
 
 const fail = (e) => { $('story').classList.remove('is-code'); $('verdict').textContent = 'The world stopped'; $('story').textContent = e.message; };
+let replays = 0;
 const replay = async () => {
-  try { run = await ask({ faults: toText(faults) }); draw(); } catch (e) { fail(e); }
+  // A download can take longer than the next change.
+  const mark = ++replays;
+  try { const next = await ask({ faults: toText(faults) }); if (mark === replays) { run = next; draw(); } } catch (e) { if (mark === replays) fail(e); }
 };
 /// Runs the world again and writes the address, so that the Back button is a way back in time.
 const go = async () => {
@@ -187,13 +217,16 @@ const go = async () => {
 };
 
 const show = () => {
-  for (const b of document.querySelectorAll('[data-file]')) b.ariaPressed = String(b.dataset.file === file);
+  if (!nodes().includes(file)) file = 'shop';
+  // The shop comes first: it is the one that can change.
+  $('files').replaceChildren(...['shop', ...nodes().filter((n) => n !== 'shop')].map((name) => element('button', { textContent: `${short(name)}.js`, ariaPressed: String(name === file), onclick: () => { file = name; show(); } })));
+  $('packages').hidden = file !== 'shop';
   $('versions').hidden = $('note').hidden = file !== 'shop';
   $('versions').style.display = file === 'shop' ? '' : 'none';
   $('source').readOnly = file !== 'shop';
   $('version').querySelector('[value=mine]').hidden = mine === '';
   $('version').value = version;
-  $('source').value = file === 'shop' ? source() : code[file];
+  $('source').value = textOf(file);
 };
 const forget = () => { seed = 1; shown = new Set(); $('find').textContent = 'Look for a bug'; };
 
@@ -230,8 +263,7 @@ $('share').onclick = async () => {
   try { await navigator.clipboard.writeText(location.href); $('share').textContent = 'Copied'; } catch { $('share').textContent = 'Copy the address of this page'; }
   setTimeout(() => { $('share').textContent = 'Copy link to this run'; }, 2000);
 };
-$('version').onchange = () => { version = $('version').value; forget(); show(); faults = []; at = Infinity; void go(); };
-for (const b of document.querySelectorAll('[data-file]')) b.onclick = () => { file = b.dataset.file; show(); };
+$('version').onchange = () => { version = $('version').value; place = VERSIONS[version]?.[0] ?? place; forget(); show(); faults = []; at = Infinity; void go(); };
 let typing;
 $('source').oninput = () => {
   mine = $('source').value;

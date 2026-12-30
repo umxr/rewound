@@ -76,7 +76,7 @@ dl p { margin: 0; color: var(--faint); font: 15px/1.5 "Avenir Next", Avenir, "Se
 #versions select { flex: 1; min-width: 0; }
 textarea { display: block; width: 100%; height: 360px; padding: 12px; background: var(--sheet); border: 1px solid var(--grid); border-radius: 0; font: 12.5px/1.6 var(--mono); tab-size: 2; white-space: pre; resize: vertical; }
 textarea:read-only { color: var(--faint); }
-#note { margin: 6px 0 0; color: var(--faint); font-size: 14px; }
+#note, #packages { margin: 6px 0 0; color: var(--faint); font-size: 14px; }
 footer { margin-top: 36px; max-width: 72ch; color: var(--faint); font-size: 14px; }
 
 @media (max-width: 960px) {

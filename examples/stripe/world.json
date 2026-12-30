@@ -1,0 +1,8 @@
+{
+  "name": "One order, one charge",
+  "nodes": [
+    { "name": "queue", "file": "queue.js" },
+    { "name": "shop", "file": "shop.js", "crashes": true, "env": { "STRIPE_KEY": "sk_test_not_a_real_key" } },
+    { "name": "api.stripe.com", "file": "stripe-api.js" }
+  ]
+}

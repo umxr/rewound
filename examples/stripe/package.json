@@ -1,0 +1,6 @@
+{
+  "name": "stripe-world",
+  "private": true,
+  "type": "module",
+  "dependencies": { "stripe": "23.4.0", "zod": "4.6.7" }
+}

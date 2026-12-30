@@ -1,0 +1,114 @@
+/// Which files a program needs. Whatever looks like the name of a file or of an installed package in its text counts, so this
+/// finds more than the program loads, and never has to understand its code.
+namespace cli_rewound
+
+struct Gathered { root: str, files: Vec<rewound.File>, seen: Set<str> }
+
+priv const CODE: [str; 8] = [".js", ".mjs", ".cjs", ".json", ".ts", ".mts", ".cts", ".jsx"]
+
+/// The highest directory above `dir` that has packages, or else the nearest that has a package.json, or else `dir`.
+priv fn root_of(dir: str) -> str needs { std.sys.Fs } {
+    let root = ""
+    let project = ""
+    let at = dir.clone()
+    while true {
+        if is_there(std.path.join(at, "node_modules"), .Dir) { root = at.clone() }
+        if project == "" && is_there(std.path.join(at, "package.json"), .File) { project = at.clone() }
+        match (try std.path.parent(at)) { .Ok(up) => { if up == at { break }; at = up }, .Err(_) => break }
+    }
+    if root != "" { root } else if project != "" { project } else { dir.clone() }
+}
+
+/// Where a file is in the world: links between machines should not hold the names of directories.
+fn Gathered.inside(g: Gathered, path: str) -> str {
+    if g.root == "/" { path.clone() } else if path == g.root { "/" } else if path.starts_with("${g.root}/") { path[g.root.len()..path.len()].clone() } else { path.clone() }
+}
+
+priv fn is_there(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(s) => s.kind == kind, .Err(_) => false }
+}
+
+priv fn Gathered.add(mut g: Gathered, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    g.files.push(rewound.File { path: g.inside(path), text: text.clone() })
+    text
+}
+
+/// A file of the project, and what its text names.
+fn Gathered.program(mut g: Gathered, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !g.seen.insert(path.clone()) { return }
+    let text = g.add(path)?
+    let dir = std.path.parent(path) ?? "/"
+    // The nearest package.json says whether a file is a module.
+    let up = dir.clone()
+    while true {
+        let config = std.path.join(up, "package.json")
+        if is_there(config, .File) { if g.seen.insert(config.clone()) { let _ = g.add(config)? }; break }
+        match (try std.path.parent(up)) { .Ok(next) => { if next == up { break }; up = next }, .Err(_) => break }
+    }
+    for name in quoted(text) {
+        if name.starts_with("./") || name.starts_with("../") {
+            let near = std.path.normalize(std.path.join(dir, name))
+            for ending in ["", ".js", ".ts", ".mjs", ".cjs", ".json", "/index.js", "/index.ts"] {
+                let file = "${near}${ending}"
+                if is_there(file, .File) { if is_code(file) { g.program(file)? }; break }
+            }
+        } else { g.package(dir, name)? }
+    }
+}
+
+priv fn is_code(name: str) -> bool { for ending in CODE { if name.ends_with(ending) { return true } }; false }
+
+/// The texts between quotes that can be the name of a module.
+priv fn quoted(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for mark in ["'", "\"", "`"] {
+        let at: u64 = 0
+        while (try text.find_from(mark, at)) is .Ok(from) {
+            let end = text.find_from(mark, from + 1) ?? break
+            let name = text[from + 1..end]
+            // Not past `end`: a single quote in a comment must not hide what comes after it.
+            at = from + 1
+            if name.len() == 0 || name.len() > 214 || name.contains(" ") || name.contains("\n") || name.contains("\\") { continue }
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// The package that `name` means for a file in `dir`, and all that this one depends on.
+priv fn Gathered.package(mut g: Gathered, dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let parts = name.split("/")
+    if parts[0] == "" || parts[0].starts_with(".") || parts[0].contains(":") { return }
+    let short = if name.starts_with("@") { if parts.len() < 2 { return }; "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
+    let at = dir.clone()
+    while true {
+        let found = std.path.join(std.path.join(at, "node_modules"), short)
+        if is_there(found, .Dir) { g.package_at(found)?; return }
+        match (try std.path.parent(at)) { .Ok(up) => { if up == at { break }; at = up }, .Err(_) => break }
+    }
+}
+
+priv fn Gathered.package_at(mut g: Gathered, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !g.seen.insert(path.clone()) { return }
+    // pnpm and workspaces put links there.
+    let real = std.sys.Fs.resolve(path)?
+    if real != path {
+        g.files.push(rewound.File { path: g.inside(path), text: "", link: g.inside(real) })
+        if !g.seen.insert(real.clone()) { return }
+    }
+    g.tree(real)?
+    let config = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(real, "package.json")) ?? "{}") ?? return
+    for kind in ["dependencies", "peerDependencies", "optionalDependencies"] {
+        if (try config.get(kind)) is .Ok(.Object { keys, .. }) { for i in 0..keys.len() { g.package(real, keys.get(i).clone())? } }
+    }
+}
+
+priv fn Gathered.tree(mut g: Gathered, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir { if entry.name != "node_modules" { g.tree(path)? } }
+        // A file that is no text is no code either.
+        else if entry.kind == .File && is_code(entry.name) && !entry.name.ends_with(".d.ts") && !entry.name.ends_with(".d.mts") && !entry.name.ends_with(".d.cts") { let _: Option<str> = try g.add(path) }
+    }
+}

@@ -36,22 +36,27 @@
       <dl id="disk"></dl>
     </section>
     <section id="code">
-      <div class="files" role="group" aria-label="Files">
-        <button data-file="shop" aria-pressed="true">shop.js</button><button data-file="payments" aria-pressed="false">payments.js</button><button data-file="warehouse" aria-pressed="false">warehouse.js</button>
-      </div>
+      <div class="files" id="files" role="group" aria-label="Files"></div>
       <label id="versions">Version <select id="version">
-        <option value="shop">The usual handler</option>
-        <option value="shop-write-first">Write first, then ship</option>
-        <option value="shop-key">Ship with an idempotency key</option>
+        <optgroup label="Ship an order">
+          <option value="shop">The usual handler</option>
+          <option value="shop-write-first">Write first, then ship</option>
+          <option value="shop-key">Ship with an idempotency key</option>
+        </optgroup>
+        <optgroup label="Charge a card, with the stripe package">
+          <option value="stripe">The usual handler</option>
+          <option value="stripe-key">The order is the idempotency key</option>
+        </optgroup>
         <option value="mine" hidden>Your version</option>
       </select></label>
       <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Source code"></textarea>
-      <p id="note">Change the handler, and the world runs again.</p>
+      <p id="note">Change the handler, and the world runs again. It can import packages from npm.</p>
+      <p id="packages"></p>
     </section>
   </aside>
 </main>
 
 <footer>
-  <p>The handler runs in Bless, a JavaScript engine written in Blood. The clock, the network, the disk and the crashes are simulated. The WebAssembly file imports nothing, so the same link always gives the same run. Nothing leaves this tab. <a href="https://github.com/umxr/rewound">Source code</a>, <a href="licenses/bless-third-party.md">licences of others</a>.</p>
+  <p>The handler runs in Bless, a JavaScript engine written in Blood. The clock, the network, the disk and the crashes are simulated. The WebAssembly file imports nothing, so the same link always gives the same run. Your code stays in this tab. If it imports packages, the tab asks npm for those by name. <a href="https://github.com/umxr/rewound">Source code</a>, <a href="licenses/bless-third-party.md">licences of others</a>.</p>
 </footer>
 <script type="module" src="page.mjs"></script>

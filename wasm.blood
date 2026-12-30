@@ -1,14 +1,14 @@
 /// The world as a WebAssembly library, for a page. Everything that goes in or out is JSON.
 namespace rewound.wasm
 
-priv linear struct Open { base: rewound.Base, scenario: rewound.Scenario, answer: str }
+priv linear struct Open { base: rewound.Base, answer: str }
 
 /// A world for this scenario: its handle, or 0 if it does not start.
 @export("rw_open")
 pub fn open(scenario: [u8]) -> u64 {
     let parsed = std.json.decode<rewound.Scenario>(std.text.from_utf8_lossy(scenario)) ?? return 0
-    match rewound.Base.new() {
-        .Ok(base) => match std.hot.try_box_new<Open>(Open { base, scenario: parsed, answer: "" }) { .Ok(handle) => handle, .Err(o) => { Open.drop(move o); 0 } },
+    match rewound.Base.new(parsed) {
+        .Ok(base) => match std.hot.try_box_new<Open>(Open { base, answer: "" }) { .Ok(handle) => handle, .Err(o) => { Open.drop(move o); 0 } },
         .Err(_) => 0,
     }
 }
@@ -19,7 +19,7 @@ priv fn Open.drop(move o: Open) { let Open { base, .. } = move o; rewound.Base.d
 @export("rw_search")
 pub fn search(handle: u64, seed: u64, count: u64) -> u64 {
     std.hot.with_box_mut<Open, u64>(handle, |mut o: Open| -> u64 {
-        o.answer = std.json.encode<rewound.Found>(o.base.search(o.scenario, seed, count))
+        o.answer = std.json.encode<rewound.Found>(o.base.search(seed, count))
         o.answer.len()
     })
 }
@@ -29,7 +29,7 @@ pub fn search(handle: u64, seed: u64, count: u64) -> u64 {
 pub fn replay(handle: u64, faults: [u8]) -> u64 {
     let list = rewound.faults_from_text(std.text.from_utf8_lossy(faults)) ?? return 0
     std.hot.with_box_mut<Open, u64>(handle, |mut o: Open| -> u64 {
-        o.answer = std.json.encode<rewound.Run>(o.base.replay(o.scenario, list))
+        o.answer = std.json.encode<rewound.Run>(o.base.replay(list))
         o.answer.len()
     })
 }

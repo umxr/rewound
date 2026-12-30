@@ -5,7 +5,7 @@ export class World {
     #wasm;
     #handle = 0n;
 
-    /// `scenario` is `{ name, nodes: [{ name, code, crashes }], faults, until_ms }`.
+    /// `scenario` is `{ name, nodes: [{ name, code, crashes, env }], files: [{ path, text }], faults, until_ms }`.
     static async open(module, scenario) {
         const world = new World();
         world.#wasm = (await WebAssembly.instantiate(module, {})).exports;

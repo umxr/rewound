@@ -7,7 +7,13 @@ pub struct NodeSpec {
     pub code: str
     /// Whether the process may die. What stands for the outside, such as a payment provider, should not.
     pub crashes: bool = false
+    /// Where the program is among the files. Without it, it is alone at `/NAME.js`.
+    pub file: str = ""
+    /// `process.env`.
+    pub env: Map<str, str> = Map.new()
 }
+
+priv fn path_of(n: NodeSpec) -> str { if n.file == "" { "/${n.name}.js" } else { n.file.clone() } }
 
 @derive(std.Json)
 pub struct Scenario {
@@ -17,6 +23,8 @@ pub struct Scenario {
     pub faults: u64 = 3
     /// When a world ends that does not come to rest, in simulated milliseconds.
     pub until_ms: u64 = 600_000
+    /// Packages, and the files that programs import.
+    pub files: Vec<File> = []
 }
 
 /// Something that goes wrong: the `nth` time that the world reaches `site`. The name of a place and not of a moment, so that
@@ -87,6 +95,8 @@ priv struct Exchange {
 priv struct Node {
     spec: NodeSpec
     rt: bless.Runtime
+    /// Whether `rt` has its own code, and not that of `Base`.
+    has_code: bool
     disk: std.sim.SimFs
     /// Counts its processes: what one asked for does not reach the next.
     life: u64
@@ -161,17 +171,24 @@ priv fn World.fault(mut w: World, site: str, kinds: u64, rarity: u64) -> u64 {
     value
 }
 
+/// Whether process number `life` of a program can be a copy of the prepared one.
+priv fn Base.is_started(b: Base, node: u64, life: u64) -> bool { if life == 0 { b.nodes[node].is_same_at_first } else { b.nodes[node].is_same_later } }
+
+priv fn Base.runtime(b: Base, node: u64, life: u64) -> bless.Runtime {
+    bless.rt_fork(if b.is_started(node, life) { b.nodes[node].rt } else { b.engine }, node + 1 + life * 1000)
+}
+
 /// Two numbers of the simulated machine that a program can see must not depend on the seed of a search, because a list of
 /// faults has to be enough to repeat a run.
-priv fn new_world(base: bless.Runtime, scenario: Scenario, move fate: Fate, keeps_steps: bool) -> World {
+priv fn new_world(base: Base, scenario: Scenario, move fate: Fate, keeps_steps: bool) -> World {
     let w = World {
         now_us: 0, seq: 0, due: [], nodes: [], exchanges: [], fate, seen: Map.new(), faults: [], chances: [], steps: [], disks: [],
         broken: .None, message: 0, serial: 0, keeps_steps,
     }
     for i in 0..scenario.nodes.len() {
         w.nodes.push(Node {
-            spec: scenario.nodes[i].clone(), rt: bless.rt_fork(base, i + 1), disk: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
-            life: 0, is_up: false, timers: Map.new(),
+            spec: scenario.nodes[i].clone(), rt: base.runtime(i, 0), disk: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
+            has_code: !base.is_started(i, 0), life: 0, is_up: false, timers: Map.new(),
         })
         w.after(0, .Boot(i))
     }
@@ -201,8 +218,20 @@ priv fn World.crash(mut w: World, node: u64, value: u64) {
     w.after(RESTART_US, .Boot(node))
 }
 
-priv fn World.turn(mut w: World, base: Base, node: u64, name: str, args: str) {
-    let (asks, failed) = turn(base.desk, mut w.nodes[node].rt, w.now_us, name, args)
+priv fn World.turn(mut w: World, mut base: Base, node: u64, name: str, args: str) {
+    if !w.nodes[node].has_code {
+        let code = std.mem.replace(mut base.nodes[node].code, .None)
+        bless.rt_give_program(mut w.nodes[node].rt, move code ?? base.nodes[node].spare.clone())
+    }
+    let (asks, failed) = turn(base.desk, base.files, mut w.nodes[node].rt, w.now_us, name, args)
+    if !w.nodes[node].has_code {
+        if bless.rt_program_size(w.nodes[node].rt) == base.nodes[node].size { base.nodes[node].code = .Some(bless.rt_take_program(mut w.nodes[node].rt)) }
+        else { w.nodes[node].has_code = true }
+    }
+    w.serve_all(node, asks, failed)
+}
+
+priv fn World.serve_all(mut w: World, node: u64, asks: Vec<Ask>, failed: Option<str>) {
     if failed is .Some(why) { w.broken = .Some("${w.nodes[node].spec.name}: ${why}"); return }
     for ask in asks {
         if w.broken is .Some(_) || !w.nodes[node].is_up { return }
@@ -305,7 +334,10 @@ priv fn World.trip(mut w: World, from: str, to: str) -> Option<u64> {
 priv fn split_url(url: str) -> (str, str) {
     let start = (url.find("://") ?? return ("", "/")) + 3
     let end = url.find_from("/", start) ?? url.len()
-    (url[start..end].clone(), if end < url.len() { url[end..url.len()].clone() } else { "/" })
+    // A program listens on one port, so the number does not matter.
+    let host = url[start..end].clone()
+    let port = host.find(":") ?? host.len()
+    (host[0..port].clone(), if end < url.len() { url[end..url.len()].clone() } else { "/" })
 }
 
 priv fn World.send(mut w: World, node: u64, ask: Ask, args: [std.json.Value]) {
@@ -374,22 +406,24 @@ priv fn World.reply(mut w: World, node: u64, ask: Ask, args: [std.json.Value]) {
     }
 }
 
-priv fn World.happen(mut w: World, base: Base, move event: Event) {
+priv fn World.happen(mut w: World, mut base: Base, move event: Event) {
     match event {
         .Boot(node) => {
-            if w.nodes[node].life > 0 {
-                w.nodes[node].rt = bless.rt_fork(base.rt, node + 1 + w.nodes[node].life * 1000)
+            let life = w.nodes[node].life
+            if life > 0 {
+                w.nodes[node].rt = base.runtime(node, life)
+                w.nodes[node].has_code = !base.is_started(node, life)
                 w.step(node, "boot", "starts again", "")
             }
             w.nodes[node].life += 1
             w.nodes[node].is_up = true
-            let args = std.json.encode<Vec<str>>([w.nodes[node].spec.name.clone(), w.nodes[node].spec.code.clone()])
-            w.turn(base, node, "boot", args)
+            if base.is_started(node, life) { w.serve_all(node, base.nodes[node].asks, base.nodes[node].failed) }
+            else { let args = base.nodes[node].args.clone(); w.turn(mut base, node, "boot", args) }
         }
         .Timer { node, life, id, serial } => {
             if !w.nodes[node].is_up || w.nodes[node].life != life || (w.nodes[node].timers.get_cloned(id) ?? 0) != serial { return }
             let _ = w.nodes[node].timers.remove(id)
-            w.turn(base, node, "timer", "[${id}]")
+            w.turn(mut base, node, "timer", "[${id}]")
         }
         .Arrive(exchange) => {
             let to = w.exchanges[exchange].to
@@ -404,7 +438,7 @@ priv fn World.happen(mut w: World, base: Base, move event: Event) {
             let peer = w.nodes[e.from].spec.name.clone()
             w.message = exchange + 1
             w.step(to, "receive", "${e.method} ${split_url(e.url).1}", peer)
-            w.turn(base, to, "request", args)
+            w.turn(mut base, to, "request", args)
         }
         .Return { exchange, ok, value } => {
             let node = w.exchanges[exchange].from
@@ -414,17 +448,17 @@ priv fn World.happen(mut w: World, base: Base, move event: Event) {
             let answer = json_list(value)
             w.message = exchange + 1
             if ok { w.step(node, "got", "${u64_at(answer, 0)}", to) } else { w.step(node, "failed", text_at(answer, 1), to) }
-            w.turn(base, node, "answer", "[${ask},${ok},${value}]")
+            w.turn(mut base, node, "answer", "[${ask},${ok},${value}]")
         }
         .Done { node, life, ask, ok, value } => {
             if !w.nodes[node].is_up || w.nodes[node].life != life { return }
-            w.turn(base, node, "answer", "[${ask},${ok},${value}]")
+            w.turn(mut base, node, "answer", "[${ask},${ok},${value}]")
         }
     }
 }
 
 /// Lets the world run until nothing is left to happen, or something is broken.
-priv fn World.go(mut w: World, base: Base, until_us: u64) {
+priv fn World.go(mut w: World, mut base: Base, until_us: u64) {
     let events: u64 = 0
     while !w.due.is_empty() && w.broken is .None && events < MOST_EVENTS {
         let first: u64 = 0
@@ -435,14 +469,15 @@ priv fn World.go(mut w: World, base: Base, until_us: u64) {
         if next.at_us > until_us { break }
         if next.at_us > w.now_us { w.now_us = next.at_us }
         events += 1
-        w.happen(base, next.event)
+        w.happen(mut base, next.event)
     }
-    for i in 0..w.nodes.len() { if w.broken is .None && w.nodes[i].is_up { w.turn(base, i, "end", "[]") } }
+    for i in 0..w.nodes.len() { if w.broken is .None && w.nodes[i].is_up { w.turn(mut base, i, "end", "[]") } }
 }
 
 /// One run of `scenario` from its start to its end.
-priv fn run_world(base: Base, scenario: Scenario, move fate: Fate, keeps_steps: bool) -> Run {
-    let w = new_world(base.rt, scenario, move fate, keeps_steps)
-    w.go(base, scenario.until_ms * MS)
+priv fn run_world(mut base: Base, move fate: Fate, keeps_steps: bool) -> Run {
+    let scenario = base.scenario.clone()
+    let w = new_world(base, scenario, move fate, keeps_steps)
+    w.go(mut base, scenario.until_ms * MS)
     Run { broken: w.broken, faults: w.faults, steps: w.steps, disks: w.disks, ended_us: w.now_us }
 }

@@ -13,3 +13,45 @@ index 18d219a..e7ef1ab 100644
      let is_root = texts[0] == "" || ops_strict_eq(vm, values[0], values[1])
      lib_string(mut vm, "${dir}${if dir == "" || is_root { "" } else if is_win { "\\" } else { "/" }}${base}")
  }
+diff --git a/pkg/bless/src/runtime.blood b/pkg/bless/src/runtime.blood
+index 3914b00..00da632 100644
+--- a/pkg/bless/src/runtime.blood
++++ b/pkg/bless/src/runtime.blood
+@@ -570,6 +570,12 @@ pub fn rt_fork(rt: Runtime, seed: u64) -> Runtime {
+     copy
+ }
+ 
++/// The state of `Math.random`: it changes when a program looks at it.
++pub fn rt_random_state(rt: Runtime) -> u64 { rt.active_vm.rng_state }
++
++/// How many functions the program has. It grows when the program compiles more code.
++pub fn rt_program_size(rt: Runtime) -> u64 { rt.active_vm.program.protos.len() }
++
+ /// Calls the exported function `name` of the active session with the JSON array `args_json`.
+ /// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
+ /// host can keep working in it.
+diff --git a/pkg/embed/main.blood b/pkg/embed/main.blood
+index 6916c42..d647d68 100644
+--- a/pkg/embed/main.blood
++++ b/pkg/embed/main.blood
+@@ -44,12 +44,18 @@ pub fn main() -> u8 {
+             for name in args[1..args.len()] { runtime = "${runtime}${script(if name.ends_with("library") { "js/${name}.js" } else { "js/${name}.ts" })?}\n" }
+             let out = "/// Written by scripts/js.sh. Do not edit.\nnamespace ${args[0]}\n\n"
+             out = "${out}${constant("RUNTIME", bless.pack_session("const __runtime = (() => {\n${runtime}\nreturn _entry;\n})();\n__runtime;"))?}"
+-            if args[0] != "command" {
++            if args[0] != "command" && args[0] != "rewound" {
+                 std.sys.Stdio.write_out(std.bytes.of_str(out))?
+                 return 0
+             }
+             let table = ""
+-            for (module, file) in modules()? {
++            for (module, given) in modules()? {
++                let file = given.clone()
++                if args[0] == "rewound" {
++                    // Only what works in a world, which has no sockets, processes or terminals.
++                    if module == "node:fs" || module == "node:fs/promises" { file = "js/guest/rewound_fs${if module == "node:fs" { "" } else { "_promises" }}.ts" }
++                    else if given.contains("/command/") && module != "node:console" && module != "node:module" || module == "node:zlib" { continue }
++                }
+                 out = "${out}${constant(constant_name(module), bless.pack_module(script(file)?, module))?}"
+                 table = "${table}    if name == \"${module}\" { return .Some(${constant_name(module)}) }\n"
+             }

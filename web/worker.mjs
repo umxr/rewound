@@ -4,9 +4,8 @@ import { World } from './rewound.mjs';
 const module = WebAssembly.compileStreaming(fetch(new URL('rewound.wasm', import.meta.url)));
 let world, open = '';
 
-onmessage = async ({ data: { id, scenario, faults, seed, count } }) => {
+onmessage = async ({ data: { id, scenario, key, faults, seed, count } }) => {
   try {
-    const key = JSON.stringify(scenario);
     if (key !== open) {
       open = '';
       world?.close();

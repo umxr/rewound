@@ -1,29 +1,46 @@
 /// Looks for the faults that break a scenario, and then for the fewest of them.
 namespace rewound
 
-/// The engine that all programs are forks of.
-pub linear struct Base { priv rt: bless.Runtime, priv desk: std.sync.Shared<std.sync.Mutex<Desk>> }
+/// A scenario whose programs are loaded. Every run starts from here.
+pub linear struct Base {
+    priv scenario: Scenario
+    priv engine: bless.Runtime
+    priv nodes: Vec<Prepared>
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    priv files: std.sync.Shared<std.sync.Mutex<Files>>
+}
 
-pub fn Base.new() -> Result<Base, str> {
+pub fn Base.new(scenario: Scenario) -> Result<Base, str> {
     let desk = new_desk()
-    match new_base(desk) {
-        .Ok(rt) => .Ok(Base { rt, desk }),
-        .Err(why) => { let _ = std.sync.Shared.release_mutex<Desk>(move desk); .Err(why) }
+    let all = new_files(scenario.files)
+    for n in scenario.nodes { add_program(mut all, n) }
+    let files = std.sync.Shared.new_mutex<Files>(all)
+    match new_engine(desk, files) {
+        .Ok(engine) => {
+            let nodes = [prepare(desk, files, engine, n) for n in scenario.nodes]
+            // Not sooner: a copy of a frozen engine that collects its garbage must not be frozen again, as `prepare` does.
+            bless.rt_freeze_strings(mut engine)
+            // Every run copies the scenario, and its texts are on the drive now.
+            let rest = Scenario { name: scenario.name.clone(), nodes: [NodeSpec { name: n.name.clone(), code: "", crashes: n.crashes } for n in scenario.nodes], faults: scenario.faults, until_ms: scenario.until_ms }
+            .Ok(Base { scenario: rest, engine, nodes, desk, files })
+        },
+        .Err(why) => { std.sync.Shared.release_mutex<Desk>(move desk); std.sync.Shared.release_mutex<Files>(move files); .Err(why) },
     }
 }
 
 pub fn Base.drop(move b: Base) {
-    let Base { desk, .. } = move b
-    let _ = std.sync.Shared.release_mutex<Desk>(move desk)
+    let Base { desk, files, .. } = move b
+    std.sync.Shared.release_mutex<Desk>(move desk)
+    std.sync.Shared.release_mutex<Files>(move files)
 }
 
-priv fn Base.run(b: Base, s: Scenario, move fate: Fate, keeps_steps: bool) -> Run {
+priv fn Base.run(mut b: Base, move fate: Fate, keeps_steps: bool) -> Run {
     std.sync.Shared.with_mutex<Desk, ()>(b.desk, |mut d: Desk| { d.random = 1; d.asks = [] })
-    run_world(b, s, move fate, keeps_steps)
+    run_world(mut b, move fate, keeps_steps)
 }
 
 /// The run with exactly these faults, step by step.
-pub fn Base.replay(b: Base, s: Scenario, faults: Vec<Fault>) -> Run { b.run(s, Fate { given: .Some(faults.clone()), random: 0, most: 0 }, true) }
+pub fn Base.replay(mut b: Base, faults: Vec<Fault>) -> Run { b.run(Fate { given: .Some(faults.clone()), random: 0, most: 0 }, true) }
 
 /// What a search found: `tried` runs, and the faults of the one that broke.
 @derive(std.Json)
@@ -37,11 +54,11 @@ pub struct Found {
 }
 
 /// Tries the seeds from `seed` on, `count` of them, until one breaks the scenario.
-pub fn Base.search(b: Base, s: Scenario, seed: u64, count: u64) -> Found {
+pub fn Base.search(mut b: Base, seed: u64, count: u64) -> Found {
     for i in 0..count {
-        let run = b.run(s, Fate { given: .None, random: std.hash.mix64(seed + i), most: s.faults }, false)
+        let run = b.run(Fate { given: .None, random: std.hash.mix64(seed + i), most: b.scenario.faults }, false)
         if run.broken is .Some(why) {
-            let (fewest, shrink_runs) = b.shrink(s, run.faults, why)
+            let (fewest, shrink_runs) = b.shrink(run.faults, why)
             return Found { tried: i + 1, broken: .Some(why.clone()), first: run.faults.clone(), fewest, shrink_runs }
         }
     }
@@ -49,12 +66,12 @@ pub fn Base.search(b: Base, s: Scenario, seed: u64, count: u64) -> Found {
 }
 
 /// Takes faults away, one at a time, and makes those that stay as simple as possible, while the scenario breaks in the same way.
-priv fn Base.shrink(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> (Vec<Fault>, u64) {
+priv fn Base.shrink(mut b: Base, faults: Vec<Fault>, why: str) -> (Vec<Fault>, u64) {
     let best = faults.clone()
     let runs: u64 = 0
     let at: u64 = 0
     while at < best.len() {
-        let (fewer, tried) = b.without(s, best, at, why)
+        let (fewer, tried) = b.without(best, at, why)
         runs += tried
         if fewer is .Some(list) { best = list.clone(); at = 0 } else { at += 1 }
     }
@@ -63,7 +80,7 @@ priv fn Base.shrink(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> (Vec<
             let simpler = best.clone()
             simpler[i].value = value
             runs += 1
-            if b.breaks(s, simpler, why) { best = simpler; break }
+            if b.breaks(simpler, why) { best = simpler; break }
         }
     }
     (best, runs)
@@ -71,24 +88,24 @@ priv fn Base.shrink(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> (Vec<
 
 /// `faults` without the one at `at`, if that still breaks the scenario. A fault less can mean that a later one has to come
 /// sooner: without the first crash of a program, what was its fifth step is now its third.
-priv fn Base.without(b: Base, s: Scenario, faults: Vec<Fault>, at: u64, why: str) -> (Option<Vec<Fault>>, u64) {
+priv fn Base.without(mut b: Base, faults: Vec<Fault>, at: u64, why: str) -> (Option<Vec<Fault>>, u64) {
     let fewer: Vec<Fault> = []
     for i in 0..faults.len() { if i != at { fewer.push(faults[i].clone()) } }
     let runs: u64 = 1
-    if b.breaks(s, fewer, why) { return (.Some(fewer), runs) }
+    if b.breaks(fewer, why) { return (.Some(fewer), runs) }
     for i in 0..fewer.len() {
         for nth in 1..fewer[i].nth {
             let sooner = fewer.clone()
             sooner[i].nth = nth
             runs += 1
-            if b.breaks(s, sooner, why) { return (.Some(sooner), runs) }
+            if b.breaks(sooner, why) { return (.Some(sooner), runs) }
         }
     }
     (.None, runs)
 }
 
-priv fn Base.breaks(b: Base, s: Scenario, faults: Vec<Fault>, why: str) -> bool {
-    match b.run(s, Fate { given: .Some(faults.clone()), random: 0, most: 0 }, false).broken { .Some(other) => other == why, .None => false }
+priv fn Base.breaks(mut b: Base, faults: Vec<Fault>, why: str) -> bool {
+    match b.run(Fate { given: .Some(faults.clone()), random: 0, most: 0 }, false).broken { .Some(other) => other == why, .None => false }
 }
 
 /// `crash:shop.3=1,lose:shop>payments.1=1`: a run as text, short enough for a link.
