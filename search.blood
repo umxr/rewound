@@ -11,17 +11,21 @@ pub linear struct Base {
 }
 
 pub fn Base.new(scenario: Scenario) -> Result<Base, str> {
+    let databases: Vec<str> = [n.name.clone() for n in scenario.nodes if n.postgres]
+    let servers: Vec<Option<postgres.Db>> = []
+    for n in scenario.nodes { match new_database(n) { .Ok(db) => servers.push(db.clone()), .Err(why) => return .Err(why.clone()) } }
     let desk = new_desk()
     let all = new_files(scenario.files)
-    for n in scenario.nodes { add_program(mut all, n) }
+    for n in scenario.nodes { if !n.postgres { add_program(mut all, n) } }
     let files = std.sync.Shared.new_mutex<Files>(all)
     match new_engine(desk, files) {
         .Ok(engine) => {
-            let nodes = [prepare(desk, files, engine, n) for n in scenario.nodes]
+            let nodes: Vec<Prepared> = []
+            for i in 0..scenario.nodes.len() { nodes.push(if servers[i] is .Some(db) { prepared_database(engine, db) } else { prepare(desk, files, engine, scenario.nodes[i], databases) }) }
             // Not sooner: a copy of a frozen engine that collects its garbage must not be frozen again, as `prepare` does.
             bless.rt_freeze_strings(mut engine)
             // Every run copies the scenario, and its texts are on the drive now.
-            let rest = Scenario { name: scenario.name.clone(), nodes: [NodeSpec { name: n.name.clone(), code: "", crashes: n.crashes } for n in scenario.nodes], faults: scenario.faults, until_ms: scenario.until_ms }
+            let rest = Scenario { name: scenario.name.clone(), nodes: [NodeSpec { name: n.name.clone(), code: "", crashes: n.crashes, postgres: n.postgres } for n in scenario.nodes], faults: scenario.faults, until_ms: scenario.until_ms }
             .Ok(Base { scenario: rest, engine, nodes, desk, files })
         },
         .Err(why) => { std.sync.Shared.release_mutex<Desk>(move desk); std.sync.Shared.release_mutex<Files>(move files); .Err(why) },

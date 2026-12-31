@@ -199,10 +199,12 @@ priv struct Prepared {
     /// What came of the start.
     asks: Vec<Ask>
     failed: Option<str>
+    /// The server with its tables, if the node is no program but a database. The rest is then worth nothing.
+    db: Option<postgres.Db>
 }
 
-priv fn prepare(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>, engine: bless.Runtime, node: NodeSpec) -> Prepared {
-    let args = "[${std.json.encode<str>(node.name)},${std.json.encode<str>(path_of(node))},${std.json.encode<Map<str, str>>(node.env)}]"
+priv fn prepare(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Shared<std.sync.Mutex<Files>>, engine: bless.Runtime, node: NodeSpec, databases: Vec<str>) -> Prepared {
+    let args = "[${std.json.encode<str>(node.name)},${std.json.encode<str>(path_of(node))},${std.json.encode<Map<str, str>>(node.env)},${std.json.encode<Vec<str>>(databases)}]"
     std.sync.Shared.with_mutex<Desk, ()>(desk, |mut d: Desk| { d.random = 1; d.asks = [] })
     let rt = bless.rt_fork(engine, 1)
     let before = bless.rt_random_state(rt)
@@ -216,7 +218,7 @@ priv fn prepare(desk: std.sync.Shared<std.sync.Mutex<Desk>>, files: std.sync.Sha
     let size = bless.rt_program_size(rt)
     let spare = bless.rt_take_program(mut rt)
     // The engine itself looks at the clock once, when a call begins.
-    Prepared { rt, code: .Some(spare.clone()), spare, size, args, is_same_at_first, is_same_later: is_same_at_first && now_us <= 1, ready: 0, asks, failed }
+    Prepared { rt, code: .Some(spare.clone()), spare, size, args, is_same_at_first, is_same_later: is_same_at_first && now_us <= 1, ready: 0, asks, failed, db: .None }
 }
 
 /// `used` is a copy that has compiled more code. The next copies get that code compiled, but it runs only when they ask for it.

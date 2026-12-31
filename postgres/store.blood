@@ -23,6 +23,8 @@ pub struct Db {
     is_noting: bool = false, noted: Option<Oops> = .None,
     /// What goes to the clients, in order.
     out: Vec<Sent> = [],
+    /// Of that, what has to wait until a statement goes on.
+    held: Vec<Sent> = [],
 }
 pub struct Sent { session: u64, bytes: std.bytes.Bytes, is_end: bool = false }
 pub const ABORTED: u64 = 18_446_744_073_709_551_615

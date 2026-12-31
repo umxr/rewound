@@ -1,0 +1,8 @@
+{
+  "name": "One payment, one transaction",
+  "nodes": [
+    { "name": "payments", "file": "payments.js" },
+    { "name": "shop", "file": "shop.js", "crashes": true },
+    { "name": "db", "postgres": true, "file": "schema.sql", "crashes": true }
+  ]
+}

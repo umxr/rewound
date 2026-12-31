@@ -721,8 +721,17 @@ pub fn Db.close(mut db: Db, session: u64, now_us: i64) {
     db.sessions[session].is_left = true
     pump(mut db, session)
 }
-/// The bytes for the clients since the last time.
-pub fn Db.take(mut db: Db) -> Vec<Sent> { std.mem.replace(mut db.out, []) }
+/// The bytes for the clients since the last time. As in PostgreSQL, a client hears nothing while its statement waits.
+pub fn Db.take(mut db: Db) -> Vec<Sent> {
+    let now: Vec<Sent> = []
+    for s in std.mem.replace(mut db.out, []) {
+        if db.sessions[s.session].job is .Some(_) { db.held.push(s.clone()); continue }
+        for h in db.held { if h.session == s.session { now.push(h.clone()) } }
+        db.held.retain({ h => h.session != s.session })
+        now.push(s.clone())
+    }
+    now
+}
 /// When `wake` has to be called next.
 pub fn Db.due(db: Db) -> Option<i64> {
     let out: Option<i64> = .None
@@ -764,6 +773,7 @@ pub fn Db.wake(mut db: Db, now_us: i64) {
 pub fn Db.crash(mut db: Db) {
     for i in 0..db.sessions.len() { if db.sessions[i].is_open { db.sessions[i].is_left = true; db.sessions[i].job = .None; hang_up(mut db, i) } }
     db.out = []
+    db.held = []
 }
 /// Runs SQL without a client, such as the schema of a world.
 pub fn Db.run(mut db: Db, sql: str) fails { Oops } {

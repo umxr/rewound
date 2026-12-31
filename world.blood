@@ -11,6 +11,8 @@ pub struct NodeSpec {
     pub file: str = ""
     /// `process.env`.
     pub env: Map<str, str> = Map.new()
+    /// Whether it is no program but a PostgreSQL server. `code` is then the SQL that made its tables.
+    pub postgres: bool = false
 }
 
 priv fn path_of(n: NodeSpec) -> str { if n.file == "" { "/${n.name}.js" } else { n.file.clone() } }
@@ -47,6 +49,8 @@ pub struct Step {
     pub peer: str
     /// The number of the request that this step belongs to, from 1 on, or 0.
     pub message: u64
+    /// Which of the connections of its program to databases it is about, from 1 on, or 0.
+    pub line: u64
     pub chances: Vec<Fault>
 }
 
@@ -72,6 +76,13 @@ priv enum Event {
     Arrive { exchange: u64 },
     Return { exchange: u64, ok: bool, value: str },
     Done { node: u64, life: u64, ask: u64, ok: bool, value: str },
+    /// Something reaches the end of a line, see database.blood.
+    Asked { line: u64, exchange: u64, bytes: Vec<u8> },
+    Told { line: u64, exchange: u64, bytes: Vec<u8> },
+    /// The database, or the program, learns that the line is gone.
+    Left(u64),
+    Cut { line: u64, code: str },
+    Wake { node: u64, life: u64, serial: u64 },
 }
 
 priv struct Due { at_us: u64, seq: u64, event: Event }
@@ -105,17 +116,23 @@ priv struct Node {
     timers: Map<u64, u64>
     /// The timers that the program does not wait for, see `unref` of Node.
     idle: Set<u64>
+    /// Of a database: its place in `servers`, the timer that it has set, and the last commit that whoever looks back can see.
+    server: Option<u64>
+    alarm: u64
+    shown_commit: Option<u64>
 }
 
 /// Where faults come from: a list, or chance.
 priv struct Fate { given: Option<Vec<Fault>>, random: u64, most: u64 }
 
-priv struct World {
+struct World {
     now_us: u64
     seq: u64
     due: Vec<Due>
     nodes: Vec<Node>
     exchanges: Vec<Exchange>
+    servers: Vec<postgres.Db>
+    lines: Vec<Line>
     fate: Fate
     seen: Map<str, u64>
     faults: Vec<Fault>
@@ -125,15 +142,21 @@ priv struct World {
     broken: Option<str>
     /// The request that the next step belongs to.
     message: u64
+    line: u64
     serial: u64
     /// Without it only `broken` and `faults` are worth something, and a run is faster.
     keeps_steps: bool
+    /// The world is over, and nothing goes wrong any more. `checks` programs still look at what came of it.
+    is_over: bool
+    checks: u64
 }
 
 priv const MS: u64 = 1000
 priv const TRIP_US: u64 = 5 * MS
 priv const DISK_US: u64 = 1 * MS
 priv const RESTART_US: u64 = 1000 * MS
+/// How long the checks at the end can take.
+priv const CHECKS_US: u64 = 60_000 * MS
 /// Node gives up on an answer after that long.
 priv const NO_ANSWER_US: u64 = 300_000 * MS
 priv const MOST_EVENTS: u64 = 20_000
@@ -144,20 +167,21 @@ priv const SLOW_US: [u64; 3] = [200 * MS, 2_000 * MS, 6_000 * MS]
 /// writes that nobody flushed.
 priv const CRASH_KINDS: u64 = 5
 
-priv fn World.step(mut w: World, node: u64, kind: str, text: str, peer: str) {
+fn World.step(mut w: World, node: u64, kind: str, text: str, peer: str) {
     let chances = std.mem.replace(mut w.chances, [])
-    let message = std.mem.replace(mut w.message, 0)
+    let (message, line) = (std.mem.replace(mut w.message, 0), std.mem.replace(mut w.line, 0))
     if !w.keeps_steps { return }
-    w.steps.push(Step { at_us: w.now_us, node: w.nodes[node].spec.name.clone(), kind: kind.clone(), text: text.clone(), peer: peer.clone(), message, chances })
+    w.steps.push(Step { at_us: w.now_us, node: w.nodes[node].spec.name.clone(), kind: kind.clone(), text: text.clone(), peer: peer.clone(), message, line, chances })
 }
 
-priv fn World.after(mut w: World, delay_us: u64, move event: Event) {
+fn World.after(mut w: World, delay_us: u64, move event: Event) {
     w.seq += 1
     w.due.push(Due { at_us: w.now_us + delay_us, seq: w.seq, event })
 }
 
 /// The value of the fault here, or 0 for none. By chance it is one in `rarity`, and one of `kinds`.
-priv fn World.fault(mut w: World, site: str, kinds: u64, rarity: u64) -> u64 {
+fn World.fault(mut w: World, site: str, kinds: u64, rarity: u64) -> u64 {
+    if w.is_over { return 0 }
     let nth = (w.seen.get_cloned(site) ?? 0) + 1
     w.seen.insert(site.clone(), nth)
     let value: u64 = 0
@@ -184,26 +208,29 @@ priv fn Base.runtime(b: Base, node: u64, life: u64) -> bless.Runtime {
 /// faults has to be enough to repeat a run.
 priv fn new_world(base: Base, scenario: Scenario, move fate: Fate, keeps_steps: bool) -> World {
     let w = World {
-        now_us: 0, seq: 0, due: [], nodes: [], exchanges: [], fate, seen: Map.new(), faults: [], chances: [], steps: [], disks: [],
-        broken: .None, message: 0, serial: 0, keeps_steps,
+        now_us: 0, seq: 0, due: [], nodes: [], exchanges: [], servers: [], lines: [], fate, seen: Map.new(), faults: [], chances: [], steps: [], disks: [],
+        broken: .None, message: 0, line: 0, serial: 0, keeps_steps, is_over: false, checks: 0,
     }
     for i in 0..scenario.nodes.len() {
+        let server: Option<u64> = .None
+        if base.nodes[i].db is .Some(db) { server = .Some(w.servers.len()); w.servers.push(db.clone()) }
         w.nodes.push(Node {
             spec: scenario.nodes[i].clone(), rt: base.runtime(i, 0), disk: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
             has_code: !base.is_started(i, 0), life: 0, is_up: false, timers: Map.new(), idle: Set.new(),
+            server, alarm: 0, shown_commit: .None,
         })
         w.after(0, .Boot(i))
     }
     w
 }
 
-priv fn World.node_named(w: World, name: str) -> Option<u64> {
+fn World.node_named(w: World, name: str) -> Option<u64> {
     for i in 0..w.nodes.len() { if w.nodes[i].spec.name == name { return .Some(i) } }
     .None
 }
 
 /// The process of `node` ends now, and starts again a little later.
-priv fn World.crash(mut w: World, node: u64, value: u64) {
+fn World.crash(mut w: World, node: u64, value: u64) {
     if value == 1 { w.step(node, "crash", "the process dies", "") } else {
         std.sim.sim_fs_crash(mut w.nodes[node].disk, value)
         w.step(node, "crash", "the power goes out", "")
@@ -218,6 +245,7 @@ priv fn World.end_process(mut w: World, node: u64) {
     w.nodes[node].is_up = false
     w.nodes[node].timers = Map.new()
     w.nodes[node].idle = Set.new()
+    w.end_lines(node)
     for i in 0..w.exchanges.len() {
         if w.exchanges[i].is_open && w.exchanges[i].to == node && w.exchanges[i].to_life == w.nodes[node].life {
             w.exchanges[i].is_open = false
@@ -244,7 +272,7 @@ priv fn World.turn(mut w: World, mut base: Base, node: u64, name: str, args: str
 
 priv fn World.serve_all(mut w: World, node: u64, asks: Vec<Ask>, failed: Option<str>) {
     if failed is .Some(why) { w.broken = .Some("${w.nodes[node].spec.name}: ${why}"); return }
-    for ask in asks {
+    for ask in joined(asks) {
         if w.broken is .Some(_) || !w.nodes[node].is_up { return }
         w.serve(node, ask)
     }
@@ -280,6 +308,8 @@ priv fn World.serve(mut w: World, node: u64, ask: Ask) {
         if u64_at(args, 0) != 0 { w.after(RESTART_US, .Boot(node)) }
         return
     }
+    if ask.op == "checked" { w.checks -= 1; return }
+    if ask.op == "cut" { w.leave_line(node, ask.id); return }
     if ask.op == "leave" { w.leave(node, ask.id); return }
     if ask.op == "hangup" {
         if !w.exchanges[ask.id].is_open { return }
@@ -296,6 +326,7 @@ priv fn World.serve(mut w: World, node: u64, ask: Ask) {
         let value = w.fault("crash:${w.nodes[node].spec.name}", CRASH_KINDS, 12)
         if value > 0 { w.crash(node, value); return }
     }
+    if ask.op == "db" { w.ask_database(node, ask, args); return }
     if ask.op == "http" { w.send(node, ask, args); return }
     if ask.op == "reply" { w.reply(node, ask, args); return }
     let life = w.nodes[node].life
@@ -356,7 +387,7 @@ priv fn World.keep_disk(mut w: World, node: u64) {
 }
 
 /// How long a message is on its way, or nothing if it gets lost.
-priv fn World.trip(mut w: World, from: str, to: str) -> Option<u64> {
+fn World.trip(mut w: World, from: str, to: str) -> Option<u64> {
     let is_lost = w.fault("lose:${from}>${to}", 1, 10) > 0
     let slow = w.fault("slow:${from}>${to}", 3, 10)
     if is_lost { return .None }
@@ -388,6 +419,13 @@ priv fn World.send(mut w: World, node: u64, ask: Ask, args: [std.json.Value]) {
         w.message = exchange + 1
         w.step(node, "send", "${method} ${path}, but nobody has the name ${host}", host)
         w.after(TRIP_US, .Return { exchange, ok: false, value: "[\"ENOTFOUND\",\"getaddrinfo ENOTFOUND\"]" })
+        return
+    }
+    if w.nodes[to].server is .Some(_) {
+        w.exchanges.push(move made)
+        w.message = exchange + 1
+        w.step(node, "send", "${method} ${path}, but a database speaks no HTTP", host)
+        w.after(TRIP_US, .Return { exchange, ok: false, value: "[\"ECONNRESET\",\"the connection was reset\"]" })
         return
     }
     made.to = to
@@ -450,6 +488,7 @@ priv fn World.happen(mut w: World, mut base: Base, move event: Event) {
             }
             w.nodes[node].life += 1
             w.nodes[node].is_up = true
+            if w.nodes[node].server is .Some(_) { w.keep_tables(node); return }
             if base.is_started(node, life) { w.serve_all(node, base.nodes[node].asks, base.nodes[node].failed) }
             else { let args = base.nodes[node].args.clone(); w.turn(mut base, node, "boot", args) }
         }
@@ -487,6 +526,38 @@ priv fn World.happen(mut w: World, mut base: Base, move event: Event) {
             if !w.nodes[node].is_up || w.nodes[node].life != life { return }
             w.turn(mut base, node, "answer", "[${ask},${ok},${value}]")
         }
+        .Asked { line, exchange, bytes } => w.reach_database(line, exchange, bytes),
+        .Told { line, exchange, bytes } => {
+            let Line { from, from_life, id, is_open, is_left, to, .. } = w.lines[line].clone()
+            if !is_open || is_left || !w.nodes[from].is_up || w.nodes[from].life != from_life { return }
+            let peer = w.nodes[to].spec.name.clone()
+            w.message = exchange + 1
+            w.line = w.lines[line].number
+            w.step(from, "got", postgres.shown_answer(bytes).0, peer)
+            w.turn(mut base, from, "told", "[${id},\"${std.enc.base64_str(bytes, .Standard)}\"]")
+        }
+        .Left(line) => {
+            let node = w.lines[line].to
+            if !w.nodes[node].is_up || w.nodes[node].life != w.lines[line].to_life { return }
+            let now = w.wall_us()
+            if w.nodes[node].server is .Some(s) { if w.lines[line].session is .Some(session) { w.servers[s].close(session, now) } }
+            w.answer_all(node)
+        }
+        .Cut { line, code } => {
+            let Line { from, from_life, id, is_left, to, .. } = w.lines[line].clone()
+            if is_left || !w.nodes[from].is_up || w.nodes[from].life != from_life { return }
+            w.lines[line].is_left = true
+            let peer = w.nodes[to].spec.name.clone()
+            w.line = w.lines[line].number
+            w.step(from, "failed", if code == "ECONNREFUSED" { "connection refused" } else if code == "" { "the connection was closed" } else { "the connection was reset" }, peer)
+            w.turn(mut base, from, "cut", "[${id},\"${code}\"]")
+        }
+        .Wake { node, life, serial } => {
+            if !w.nodes[node].is_up || w.nodes[node].life != life || w.nodes[node].alarm != serial { return }
+            let now = w.wall_us()
+            if w.nodes[node].server is .Some(s) { w.servers[s].wake(now) }
+            w.answer_all(node)
+        }
     }
 }
 
@@ -504,21 +575,33 @@ priv fn World.is_awaited(w: World) -> bool {
     false
 }
 
-/// Lets the world run until nothing is left to happen, or something is broken.
+/// Lets the world run until nothing is left to happen, or something is broken. Then the programs look at what came of it.
 priv fn World.go(mut w: World, mut base: Base, until_us: u64) {
+    w.run_until(mut base, until_us)
+    w.is_over = true
+    for i in 0..w.nodes.len() {
+        if w.broken is .None && w.nodes[i].is_up && w.nodes[i].server is .None { w.checks += 1; w.turn(mut base, i, "end", "[]") }
+    }
+    if w.checks > 0 && w.broken is .None {
+        let end = w.now_us + CHECKS_US
+        w.run_until(mut base, end)
+        if w.checks > 0 && w.broken is .None { w.broken = .Some("a check at the end does not finish") }
+    }
+}
+
+priv fn World.run_until(mut w: World, mut base: Base, until_us: u64) {
     let events: u64 = 0
-    while w.is_awaited() && w.broken is .None && events < MOST_EVENTS {
+    while (if w.is_over { w.checks > 0 && !w.due.is_empty() } else { w.is_awaited() }) && w.broken is .None && events < MOST_EVENTS {
         let first: u64 = 0
         for i in 1..w.due.len() {
             if (w.due[i].at_us, w.due[i].seq) < (w.due[first].at_us, w.due[first].seq) { first = i }
         }
+        if w.due[first].at_us > until_us { break }
         let .Ok(next) = try w.due.swap_remove(first) else { break }
-        if next.at_us > until_us { break }
         if next.at_us > w.now_us { w.now_us = next.at_us }
         events += 1
         w.happen(mut base, next.event)
     }
-    for i in 0..w.nodes.len() { if w.broken is .None && w.nodes[i].is_up { w.turn(mut base, i, "end", "[]") } }
 }
 
 /// One run of `scenario` from its start to its end.

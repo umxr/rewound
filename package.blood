@@ -6,6 +6,7 @@ Package {
     ffi: Ffi { symbols: ["rw_*"] }
     deps: [
         Dep { name: "bless", source: .Path { path: "vendor/bless/pkg/bless" }, caps: [.Clock] },
+        Dep { name: "postgres", source: .Path { path: "postgres" } },
         Dep { name: "crypto", source: .Path { path: "vendor/bless/pkg/crypto" }, caps: [.Fs] },
     ]
 }

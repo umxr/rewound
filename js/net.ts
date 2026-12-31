@@ -1,9 +1,11 @@
 // The network under `node:net`, `node:tls` and `node:http`, which are Bless's own. It answers the system calls that they make. A connection
 // to another machine ends in `_serve`, which speaks HTTP and hands whole requests to the world: messages get lost there, and not packets.
+// One to a database ends in the world itself, which gets the bytes (database.blood).
 
 type Address = [ip: string, port: number, family: 4];
 /// One end of a connection. `hasEnded` says that the other one sends no more.
-interface End { peer: End | undefined; fd: number; got: Uint8Array[]; hasEnded: boolean; fault: string; own: Address; other: Address; isSecure: boolean }
+/// `line` is its number in the world, if it is the far end of a connection to a database.
+interface End { line: number; to: string; peer: End | undefined; fd: number; got: Uint8Array[]; hasEnded: boolean; fault: string; own: Address; other: Address; isSecure: boolean }
 /// Where a server of the program listens. `waiting` are connections that it has not accepted yet.
 interface Door { port: number; own: Address; waiting: number[] }
 interface Watch { reads: boolean; writes: boolean; run: (readable: boolean, writable: boolean) => void; isQueued: boolean }
@@ -42,13 +44,31 @@ const _poke = (fd: number): void => {
 };
 
 const _open = (own: Address, other: Address): [End, End] => {
-  const end = (own: Address, other: Address): End => ({ peer: undefined, fd: ++_lastFd, got: [], hasEnded: false, fault: "", own, other, isSecure: false });
+  const end = (own: Address, other: Address): End => ({ line: 0, to: "", peer: undefined, fd: ++_lastFd, got: [], hasEnded: false, fault: "", own, other, isSecure: false });
   const a = end(own, other), b = end(other, own);
   a.peer = b; b.peer = a;
   for (const one of [a, b]) _fds.set(one.fd, one);
   return [a, b];
 };
 const _nextPort = (): number => { _lastPort = _lastPort >= 65535 ? 49152 : _lastPort + 1; return _lastPort; };
+/// The names of the databases in this world, and the lines to them.
+const _databases = new Set<string>(), _lines = new Map<number, End>();
+/// What a client of PostgreSQL sends first if it wants TLS. Nobody can listen in here, so it gets a yes, and nothing changes.
+const _isTlsWish = (b: Uint8Array): boolean => b.length === 8 && b[0] === 0 && b[4] === 4 && b[5] === 210 && b[6] === 22 && b[7] === 47;
+const _tell = (far: End, bytes: Uint8Array): void => {
+  if (_isTlsWish(bytes)) { far.peer!.got.push(new Uint8Array([83])); _poke(far.peer!.fd); return; }
+  __rewound("db", far.line, JSON.stringify([far.to, (Buffer.from(bytes) as any).toString("base64")]));
+};
+const _hangUp = (far: End): void => { if (_lines.delete(far.line)) __rewound("cut", far.line, "[]"); };
+/// The database says something, or the line is gone: with a code for an error, and else as the other side closes it.
+const _hear = (id: number, bytes: Uint8Array): void => { const near = _lines.get(id)?.peer; if (near) { near.got.push(bytes); _poke(near.fd); } };
+const _loseLine = (id: number, code: string): void => {
+  const near = _lines.get(id)?.peer;
+  _lines.delete(id);
+  if (!near) return;
+  if (code) near.fault = code; else near.hasEnded = true;
+  _poke(near.fd);
+};
 const _refused = (code: string): { code: string } => ({ code });
 
 const _net = (_lent: Uint8Array | null, op: string, ...args: any[]): unknown => {
@@ -65,7 +85,9 @@ const _net = (_lent: Uint8Array | null, op: string, ...args: any[]): unknown => 
     const door = _doors.get(port);
     if (_isHere(name) && !door) return _refused("ECONNREFUSED");
     const [near, far] = _open([_isHere(name) ? "127.0.0.1" : "10.0.0.1", _nextPort(), 4], [ip, port, 4]);
-    if (_isHere(name)) { door!.waiting.push(far.fd); _poke(door!.fd); } else _serve(far, name, port);
+    if (_isHere(name)) { door!.waiting.push(far.fd); _poke(door!.fd); }
+    else if (_databases.has(name)) { far.line = ++_lastAsk; far.to = name; _lines.set(far.line, far); }
+    else _serve(far, name, port);
     return near.fd;
   }
   if (op === "connectPath" || op === "listenPath" || op === "datagram") return _refused("EACCES");
@@ -75,7 +97,7 @@ const _net = (_lent: Uint8Array | null, op: string, ...args: any[]): unknown => 
   if ("waiting" in one) return op === "accept" ? one.waiting.shift() ?? _refused("EAGAIN") : op === "address" ? one.own : null;
   switch (op) {
     case "address": return args[1] ? one.other : one.own;
-    case "reset": if (one.peer) one.peer.fault = "ECONNRESET"; return null;
+    case "reset": if (one.peer) { if (one.peer.line) _hangUp(one.peer); one.peer.fault = "ECONNRESET"; } return null;
     // Nobody can listen in on this network, so there is nothing to hide.
     case "secure": case "secureServer": one.isSecure = true; return [Array.isArray(args[2]) && args[2].includes("http/1.1") ? "http/1.1" : ""];
     case "handshake": return [""];
@@ -102,11 +124,12 @@ const _process_call = (lent: Uint8Array | null, op: string, fd: number, most = 6
   }
   if (op === "write") {
     if (!peer) return _refused("EPIPE");
-    peer.got.push(lent!.slice());
-    _poke(peer.fd);
+    if (peer.line) _tell(peer, lent!); else { peer.got.push(lent!.slice()); _poke(peer.fd); }
     return lent!.length;
   }
   if (op === "shutdown" || op === "close") {
+    // A server of PostgreSQL closes its side when the client does.
+    if (peer?.line) { _hangUp(peer); one.hasEnded = true; _poke(fd); }
     if (peer) { peer.hasEnded = true; if (op === "close") peer.peer = undefined; _poke(peer.fd); }
     if (op === "close") { one.peer = undefined; _fds.delete(fd); _watched.delete(fd); }
   }

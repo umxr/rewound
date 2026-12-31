@@ -82,8 +82,10 @@ const _timers = _loader.builtinExports("timers");
 _process = _loader.builtinExports("process");
 _defineGlobals({
   Buffer: _loader.builtinExports("buffer").Buffer,
-  console, navigator: _navigator, Request: _Request, Response: _Response, fetch: _simFetch,
+  console, Request: _Request, Response: _Response, fetch: _simFetch,
   process: _process, global: globalThis,
+  // Packages read this too, to see in which runtime they are.
+  navigator: { userAgent: `Node.js/${_process.versions.node.split(".")[0]}`, language: "en-US", languages: ["en-US"], hardwareConcurrency: 1, platform: "linux" },
   ...Object.fromEntries(["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate"].map((name) => [name, _timers[name]])),
 });
 // Packages look at these to know that they run in Node.
@@ -110,9 +112,10 @@ const _fatal = (error: unknown, origin: string): void => {
 
 /// Each answers with a promise, because everything that waits for one then runs before the world goes on.
 const _entry = {
-  boot: async (name: string, file: string, env: Record<string, string>) => {
+  boot: async (name: string, file: string, env: Record<string, string>, databases: string[]) => {
     void (async () => {
       _ownName = name;
+      for (const one of databases) _databases.add(one);
       Object.assign(_process.env, env);
       _loader.setMainPath(file);
       const main = _loader.fileModule(file, "", false);
@@ -123,16 +126,17 @@ const _entry = {
     })().catch((e) => { __rewound("broken", 0, JSON.stringify([`${name} does not start: ${_why(e)}`])); });
   },
   request: async (exchange: number, method: string, url: string, headers: [string, string][], body: string) => {
+    const hangUp = (code: string): undefined => { __rewound("hangup", exchange, JSON.stringify([code])); };
     void (async () => {
       const at = new URL(url), door = _doorFor(at);
-      if (door) return _knock(door, method, at, headers, body);
+      // A server that closes the connection has given its answer.
+      if (door) return _knock(door, method, at, headers, body).catch((e) => { if (String(e?.code).startsWith("ECONN")) return hangUp(e.code); throw e; });
       const handler = _program?.fetch ? _program.fetch.bind(_program) : _program;
-      if (typeof handler !== "function") throw Object.assign(new Error("Nothing listens here: neither a server nor export default { fetch(request) {} }"), { code: "ECONNREFUSED" });
+      if (typeof handler !== "function") { return hangUp("ECONNREFUSED"); }
       const response = await handler(new _Request(url, { method, headers, body: method === "GET" || method === "HEAD" ? undefined : body }), _process.env, { waitUntil: () => {}, passThroughOnException: () => {} });
       return [response.status, [...response.headers], await response.text()];
-    })().then((answer) => { __rewound("reply", exchange, JSON.stringify(answer)); }, (e) => {
-      // A server that closes the connection has given its answer. A handler that throws has not, so whoever runs it does.
-      if (String(e?.code).startsWith("ECONN")) { __rewound("hangup", exchange, JSON.stringify([e.code])); return; }
+    })().then((answer) => { if (answer) __rewound("reply", exchange, JSON.stringify(answer)); }, (e) => {
+      // A handler that throws has not given one, so whoever runs it does.
       console.error(_why(e));
       __rewound("reply", exchange, JSON.stringify([500, [], "Internal Server Error"]));
     });
@@ -148,7 +152,11 @@ const _entry = {
     waiting[1](code.startsWith("ECONN") || code === "ENOTFOUND" ? _failed(cause) : cause);
   },
   timer: async (id: number) => { try { _fireTimer({ id }); } catch (e) { _fatal(e, "uncaughtException"); } },
-  end: async () => { for (const run of _atEnd) await run(); },
+  told: async (line: number, bytes: string) => { _hear(line, new Uint8Array(Buffer.from(bytes, "base64") as never)); },
+  cut: async (line: number, code: string) => { _loseLine(line, code); },
+  end: async () => {
+    void (async () => { for (const run of _atEnd) await run(); })().then(() => { __rewound("checked", 0, "[]"); }, (e) => { __rewound("broken", 0, JSON.stringify([`${_ownName}: ${_why(e)}`])); });
+  },
   settle: async () => {
     for (const [promise, reason] of (globalThis as any).__ps_rejections()) {
       try { if (!_isOver && !_process.emit("unhandledRejection", reason, promise)) _fatal(reason, "unhandledRejection"); } catch (e) { _fatal(e, "uncaughtException"); }

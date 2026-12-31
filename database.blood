@@ -1,0 +1,210 @@
+/// Databases of a world, and the connections of programs to them. A message is all that a program writes in one turn, or all that the
+/// server answers at once. As with TCP, messages arrive in order, and a lost one breaks the connection.
+namespace rewound
+
+/// A connection of a program to a database.
+priv struct Line {
+    from: u64
+    from_life: u64
+    /// What the program calls it.
+    id: u64
+    /// Which one of this program it is, from 1 on.
+    number: u64
+    to: u64
+    to_life: u64
+    /// What the server calls it, once it knows of it.
+    session: Option<u64>
+    /// The network between the two is there.
+    is_open: bool
+    /// The program has closed it, or knows that it is gone.
+    is_left: bool
+    /// When the last message arrives there, and here.
+    there_us: u64
+    here_us: u64
+    /// The questions that have no answer yet.
+    asked: Vec<u64>
+    /// The SQL of its prepared statements.
+    names: Map<str, str>
+}
+
+/// The server that a node of this scenario is, if it is one. `.Err` says what is wrong with its SQL.
+priv fn new_database(n: NodeSpec) -> Result<Option<postgres.Db>, str> {
+    if !n.postgres { return .Ok(.None) }
+    let db = postgres.Db.new(1, (EPOCH_MS * 1000).to_i64())
+    let made = try db.run(n.code)
+    match made { .Ok(_) => .Ok(.Some(db)), .Err(e) => .Err("the SQL of ${n.name} fails: ${e.message}") }
+}
+
+priv fn prepared_database(engine: bless.Runtime, db: postgres.Db) -> Prepared {
+    let rt = bless.rt_fork(engine, 1)
+    let spare = bless.rt_take_program(mut rt)
+    Prepared { rt, code: .None, spare, size: 0, args: "", is_same_at_first: true, is_same_later: true, ready: 0, asks: [], failed: .None, db: .Some(db.clone()) }
+}
+
+/// Parts of one message to a database that a program wrote one after the other become one, if nothing else left the program between.
+priv fn joined(asks: Vec<Ask>) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for ask in asks {
+        if ask.op == "db" {
+            let at = out.len()
+            while at > 0 && (out[at - 1].op == "log" || out[at - 1].op == "timer" || out[at - 1].op == "ref") { at -= 1 }
+            if at > 0 && out[at - 1].op == "db" && out[at - 1].id == ask.id {
+                let (first, second) = (json_list(out[at - 1].args), json_list(ask.args))
+                let bytes = std.enc.base64_decode_vec(text_at(first, 1), .Standard) ?? []
+                for b in std.enc.base64_decode_vec(text_at(second, 1), .Standard) ?? [] { bytes.push(b) }
+                out[at - 1].args = std.json.encode<Vec<str>>([text_at(first, 0), std.enc.base64_str(bytes, .Standard)])
+                continue
+            }
+        }
+        out.push(ask.clone())
+    }
+    out
+}
+
+/// The clock of the servers.
+fn World.wall_us(w: World) -> i64 { (EPOCH_MS * 1000 + w.now_us).to_i64() }
+
+fn World.line_of(w: World, node: u64, id: u64) -> Option<u64> {
+    for i in 0..w.lines.len() { if w.lines[i].from == node && w.lines[i].id == id && w.lines[i].from_life == w.nodes[node].life { return .Some(i) } }
+    .None
+}
+
+fn World.ask_database(mut w: World, node: u64, ask: Ask, args: [std.json.Value]) {
+    let host = text_at(args, 0)
+    let bytes = std.enc.base64_decode_vec(text_at(args, 1), .Standard) ?? []
+    let to = w.node_named(host) ?? return
+    let line = w.line_of(node, ask.id) ?? {
+        let number: u64 = 1
+        for l in w.lines { if l.from == node { number += 1 } }
+        w.lines.push(Line { from: node, from_life: w.nodes[node].life, id: ask.id, number, to, to_life: w.nodes[to].life, session: .None, is_open: true, is_left: false, there_us: 0, here_us: 0, asked: [], names: Map.new() })
+        w.lines.len() - 1
+    }
+    if !w.lines[line].is_open { return }
+    let text = postgres.shown_request(bytes, mut w.lines[line].names)
+    // Goodbyes are nothing that a run is about.
+    if text == "" { w.leave_line(node, ask.id); return }
+    let exchange = w.exchanges.len()
+    w.exchanges.push(Exchange { from: node, from_life: w.nodes[node].life, ask: 0, to, to_life: 0, is_open: false, is_left: true, method: "", url: "", headers: "", body: "" })
+    let from = w.nodes[node].spec.name.clone()
+    let way = w.trip(from, host)
+    w.message = exchange + 1
+    w.line = w.lines[line].number
+    match way {
+        .Some(us) => {
+            w.step(node, "send", if us > TRIP_US { "${text}, on a slow line" } else { text }, host)
+            w.lines[line].there_us = std.num.max(w.now_us + us, w.lines[line].there_us)
+            w.after(w.lines[line].there_us - w.now_us, .Asked { line, exchange, bytes })
+        }
+        .None => { w.step(node, "lost", "${text} gets lost", host); w.break_line(line, "ECONNRESET") }
+    }
+}
+
+/// The network between the two is gone, and both learn it.
+fn World.break_line(mut w: World, line: u64, code: str) {
+    if !w.lines[line].is_open { return }
+    w.lines[line].is_open = false
+    w.after(TRIP_US, .Left(line))
+    w.after(TRIP_US, .Cut { line, code: code.clone() })
+}
+
+/// The program closes a connection. What it has sent still arrives.
+fn World.leave_line(mut w: World, node: u64, id: u64) {
+    let line = w.line_of(node, id) ?? return
+    if w.lines[line].is_left { return }
+    w.lines[line].is_left = true
+    if !w.lines[line].is_open { return }
+    w.lines[line].there_us = std.num.max(w.now_us + TRIP_US, w.lines[line].there_us)
+    w.after(w.lines[line].there_us - w.now_us, .Left(line))
+}
+
+/// The process of `node` is gone, and with it its end of each line.
+fn World.end_lines(mut w: World, node: u64) {
+    if w.nodes[node].server is .Some(s) { w.servers[s].crash() }
+    for i in 0..w.lines.len() {
+        if w.lines[i].from == node && w.lines[i].from_life == w.nodes[node].life { w.leave_line(node, w.lines[i].id) }
+        else if w.lines[i].to == node && w.lines[i].is_open && w.lines[i].to_life == w.nodes[node].life { w.break_line(i, "ECONNRESET") }
+    }
+}
+
+/// A message arrives at the server.
+fn World.reach_database(mut w: World, line: u64, exchange: u64, bytes: Vec<u8>) {
+    if !w.lines[line].is_open { return }
+    let node = w.lines[line].to
+    let is_first = w.lines[line].session is .None
+    if !w.nodes[node].is_up || (!is_first && w.nodes[node].life != w.lines[line].to_life) { w.break_line(line, if is_first { "ECONNREFUSED" } else { "ECONNRESET" }); return }
+    let peer = w.nodes[w.lines[line].from].spec.name.clone()
+    w.message = exchange + 1
+    w.line = w.lines[line].number
+    w.step(node, "receive", postgres.shown_request(bytes, mut w.lines[line].names), peer)
+    w.lines[line].asked.push(exchange)
+    let now = w.wall_us()
+    let waits = false
+    if w.nodes[node].server is .Some(s) {
+        if is_first { w.lines[line].session = .Some(w.servers[s].open()); w.lines[line].to_life = w.nodes[node].life }
+        let session = w.lines[line].session ?? 0
+        w.servers[s].receive(session, bytes, now)
+        waits = w.servers[s].is_waiting(session)
+    }
+    if waits { w.message = exchange + 1; w.line = w.lines[line].number; w.step(node, "wait", "lets it wait for a lock", peer) }
+    w.answer_all(node)
+}
+
+/// Sends what the server has to say, and sets its timer.
+fn World.answer_all(mut w: World, node: u64) {
+    let sent: Vec<postgres.Sent> = []
+    if w.nodes[node].server is .Some(s) { sent = w.servers[s].take() }
+    w.keep_tables(node)
+    let name = w.nodes[node].spec.name.clone()
+    // All that goes to one client now is one message.
+    let done: Set<u64> = Set.new()
+    for i in 0..sent.len() {
+        let session = sent[i].session
+        if !done.insert(session) { continue }
+        let bytes: Vec<u8> = []
+        let is_end = false
+        for s in sent { if s.session == session { for b in s.bytes.view_of() { bytes.push(b) }; if s.is_end { is_end = true } } }
+        let found: Option<u64> = .None
+        for l in 0..w.lines.len() { if w.lines[l].to == node && w.lines[l].to_life == w.nodes[node].life && w.lines[l].session is .Some(s) { if s == session { found = .Some(l) } } }
+        let line = found ?? continue
+        if !w.lines[line].is_open || w.lines[line].is_left { continue }
+        if !bytes.is_empty() {
+            if w.nodes[node].spec.crashes && w.fault("crash:${name}", 1, 12) > 0 { w.crash(node, 1); return }
+            let (text, answers) = postgres.shown_answer(bytes)
+            let exchange = if w.lines[line].asked.is_empty() { w.exchanges.len() } else { w.lines[line].asked[0] }
+            for _ in 0..answers { if !w.lines[line].asked.is_empty() { let _: Option<u64> = try w.lines[line].asked.remove(0) } }
+            let to = w.nodes[w.lines[line].from].spec.name.clone()
+            let way = w.trip(name, to)
+            w.message = exchange + 1
+            w.line = w.lines[line].number
+            match way {
+                .Some(us) => {
+                    w.step(node, "answer", if us > TRIP_US { "${text}, on a slow line" } else { text }, to)
+                    w.lines[line].here_us = std.num.max(w.now_us + us, w.lines[line].here_us)
+                    w.after(w.lines[line].here_us - w.now_us, .Told { line, exchange, bytes })
+                }
+                .None => { w.step(node, "lost", "the answer ${text} gets lost", to); w.break_line(line, "ECONNRESET"); continue }
+            }
+        }
+        if is_end { w.lines[line].here_us = std.num.max(w.now_us + TRIP_US, w.lines[line].here_us); w.after(w.lines[line].here_us - w.now_us, .Cut { line, code: "" }) }
+    }
+    let due: Option<i64> = .None
+    if w.nodes[node].server is .Some(s) { due = w.servers[s].due() }
+    w.nodes[node].alarm += 1
+    if due is .Some(at) {
+        let wait = std.num.max(at - w.wall_us(), 0).to_u64()
+        w.after(wait, .Wake { node, life: w.nodes[node].life, serial: w.nodes[node].alarm })
+    }
+}
+
+/// Remembers the tables as they are now, for whoever looks back, if there was a commit.
+fn World.keep_tables(mut w: World, node: u64) {
+    if !w.keeps_steps { return }
+    let files: Vec<DiskFile> = []
+    if w.nodes[node].server is .Some(s) {
+        let commit = w.servers[s].commits_until_now()
+        if w.nodes[node].shown_commit is .Some(c) { if c == commit { return } }
+        w.nodes[node].shown_commit = .Some(commit)
+        for (name, text) in w.servers[s].tables_as_text() { files.push(DiskFile { name: name.clone(), text: text.clone() }) }
+    }
+    w.disks.push(DiskAt { step: if w.steps.is_empty() { 0 } else { w.steps.len() - 1 }, node: w.nodes[node].spec.name.clone(), files })
+}
