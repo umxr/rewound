@@ -435,7 +435,7 @@ priv fn send_portal(mut db: Db, session: u64, name: str, mut p: Portal, limit: u
     if p.it.out is .Some(out) { for i in 0..count { send_row(mut db, session, p.rest[i], out, p.formats)? } }
     let is_part = limit != 0 && count == limit
     p.rest = [p.rest[i].clone() for i in count..p.rest.len()]
-    if is_part { send_empty(mut db, session, 's') } else { send_text(mut db, session, 'C', if p.tag.starts_with("SELECT ") { "SELECT ${count}" } else { p.tag.clone() }) }
+    if is_part { send_empty(mut db, session, 's') } else { send_text(mut db, session, 'C', if p.it.out is .Some(_) && p.tag.starts_with("SELECT ") { "SELECT ${count}" } else { p.tag.clone() }) }
     db.sessions[session].portals.insert(name.clone(), p.clone())
 }
 priv fn fail_job(mut db: Db, session: u64, job: Job, e: Oops) {

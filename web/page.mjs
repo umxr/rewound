@@ -1,27 +1,31 @@
 /// The page: a run as a strip of paper, and the ways to change it. All that a run needs is in the address, after the `#`.
-import { EXPRESS_4, EXPRESS_5 } from './locks.mjs';
+import { EXPRESS_4, EXPRESS_5, PG } from './locks.mjs';
 import { imported, packagesFor, toLock } from './packages.mjs';
 
 const $ = (id) => document.getElementById(id);
 /// The worlds that a shop can be in. `npm` has the versions of the packages that its handlers were written for, and `calm` says what
-/// happens without a fault. If the shop `crashes`, its process can die at any step.
+/// happens without a fault. If the shop `crashes`, its process can die at any step. A database can always, and its file is its SQL.
 const WORLDS = {
   shop: { name: 'A paid order', nodes: ['payments', 'shop', 'warehouse'], files: { payments: 'demo/payments', warehouse: 'demo/warehouse' }, npm: '', env: {}, crashes: true, calm: 'the order goes through once and everybody is happy' },
   stripe: { name: 'One order, one charge', nodes: ['queue', 'shop', 'api.stripe.com'], files: { queue: 'stripe/queue', 'api.stripe.com': 'stripe/stripe-api' }, npm: 'stripe@23.4.0,zod@4.6.7', env: { STRIPE_KEY: 'sk_test_not_a_real_key' }, crashes: true, calm: 'the customer pays once and everybody is happy' },
   signup: { name: 'One customer, one welcome', nodes: ['website', 'shop', 'mail'], files: { website: 'express/website', mail: 'express/mail' }, npm: EXPRESS_4, env: {}, crashes: false, calm: 'the customer gets one email and everybody is happy' },
+  payment: { name: 'One payment, one transaction', nodes: ['payments', 'shop', 'db'], files: { payments: 'postgres/payments', db: 'postgres/schema.sql' }, npm: PG, env: {}, crashes: true, calm: 'the payment counts once and everybody is happy' },
 };
 /// The handlers, each with its world, its file, and its packages if they are not those of the world.
 const VERSIONS = {
   shop: ['shop', 'demo/shop'], 'shop-write-first': ['shop', 'demo/shop-write-first'], 'shop-key': ['shop', 'demo/shop-key'],
   stripe: ['stripe', 'stripe/shop'], 'stripe-key': ['stripe', 'stripe/shop-key'],
   'express-4': ['signup', 'express/shop'], 'express-5': ['signup', 'express/shop', EXPRESS_5],
+  postgres: ['payment', 'postgres/shop'], 'postgres-lock': ['payment', 'postgres/shop-lock'], 'postgres-serializable': ['payment', 'postgres/shop-serializable'],
 };
 const MOST_WORLDS = 10_000, BATCH = 250;
 /// How long a program may keep the worker busy before the page ends it.
 const PATIENCE_MS = 10_000;
 
+/// A program is named without its ending, and the SQL of a database with it.
+const isDatabase = (path) => path.endsWith('.sql');
 const texts = [...Object.values(VERSIONS).map(([, path]) => path), ...Object.values(WORLDS).flatMap((w) => Object.values(w.files))];
-const code = Object.fromEntries(await Promise.all(texts.map(async (path) => [path, await (await fetch(`${path}.js`)).text()])));
+const code = Object.fromEntries(await Promise.all(texts.map(async (path) => [path, await (await fetch(isDatabase(path) ? path : `${path}.js`)).text()])));
 
 // What the address says.
 let version = 'shop', mine = '', faults = [], place = 'shop';
@@ -67,9 +71,9 @@ const endWorker = (why) => { worker.terminate(); const all = [...pending.values(
 startWorker();
 const ask = async (question) => {
   const given = scenario(), text = source();
-  const isMine = version === 'mine';
+  const isMine = version === 'mine', programs = nodes().filter((name) => name !== base()).map(textOf).join('\n');
   $('packages').textContent = 'Getting packages from npm…';
-  const { files, lock } = await packagesFor(text, isMine ? npm : lockOf(version)).catch((e) => { $('packages').textContent = ''; throw e; });
+  const { files, lock } = await packagesFor(programs, isMine ? npm : lockOf(version)).catch((e) => { $('packages').textContent = ''; throw e; });
   if (isMine && version === 'mine' && text === mine && npm !== lock) { npm = lock; history.replaceState(null, '', await address()); }
   // Those that it names itself, and how many these need.
   const all = toLock(lock), own = imported(text).filter((name) => all.has(name)).map((name) => `${name} ${all.get(name)}`), others = all.size - own.length;
@@ -84,8 +88,10 @@ const tell = (question) => new Promise((resolve, reject) => {
 const source = () => version === 'mine' ? mine : code[VERSIONS[version][1]];
 const lockOf = (version) => VERSIONS[version][2] ?? WORLDS[VERSIONS[version][0]].npm;
 const nodes = () => WORLDS[place].nodes;
+/// The database of this world, if it has one.
+const base = () => nodes().find((name) => isDatabase(WORLDS[place].files[name] ?? ''));
 const textOf = (name) => name === 'shop' ? source() : code[WORLDS[place].files[name]];
-const scenario = () => ({ name: WORLDS[place].name, faults: 3, until_ms: 600_000, nodes: nodes().map((name) => ({ name, code: textOf(name), crashes: name === 'shop' && WORLDS[place].crashes, env: name === 'shop' ? WORLDS[place].env : {} })) });
+const scenario = () => ({ name: WORLDS[place].name, faults: 3, until_ms: 600_000, nodes: nodes().map((name) => ({ name, code: textOf(name), crashes: name === base() || (name === 'shop' && WORLDS[place].crashes), env: name === 'shop' ? WORLDS[place].env : {}, postgres: name === base() })) });
 /// `stripe` for `api.stripe.com`.
 const short = (name) => name.split('.').at(-2) ?? name;
 
@@ -98,7 +104,7 @@ const span = (us) => us >= 60e6 ? `${Math.round(us / 60e6)} min` : us >= 1e6 ? `
 const hasFailed = (s) => s.kind === 'exit' && s.text.startsWith('nobody');
 const sentence = (s) => ({
   send: `asks ${short(s.peer)}: ${s.text}`, receive: `gets ${s.text}`, answer: `answers ${s.text}`, got: `hears ${s.text} from ${short(s.peer)}`,
-  leave: `stops waiting for ${short(s.peer)}`, failed: `has no answer from ${short(s.peer)}: ${s.text}`,
+  leave: `stops waiting for ${short(s.peer)}`, wait: 'has to wait for a lock', failed: `has no answer from ${short(s.peer)}: ${s.text}`,
   crash: s.text.includes('power') ? 'loses power' : 'dies', lost: `sends ${s.text.replace(' gets lost', ', which gets lost')}`,
   read: s.text.replace(/^(read|list)/, '$1s'), write: s.text.replace(/^(\w+)/, '$1s'), log: `logs ${s.text}`, exit: `${hasFailed(s) ? 'dies' : 'ends'}: ${s.text}`, broken: `sees: ${s.text}`,
 })[s.kind] ?? s.text;
@@ -107,6 +113,8 @@ const isFault = (s) => ['crash', 'lost', 'broken'].includes(s.kind) || hasFailed
 /// What a fault would do, in words, for each value it can have.
 const choices = (c) => {
   const [kind, where] = c.site.split(':');
+  if (kind === 'crash' && where === base()) return [[1, 'Kill the database']];
+  if (kind === 'lose' && where.split('>').includes(base())) return [[1, 'Break this connection']];
   if (kind === 'crash') return [[1, `Kill the ${where} process`], [Math.max(2, c.value), `Cut the power of the ${where}`]];
   if (kind === 'lose') return [[1, 'Lose this message']];
   return [[1, 'Delay it 0.2 s'], [2, 'Delay it 2 s'], [3, 'Delay it 6 s']];
@@ -117,6 +125,8 @@ const describe = (list) => {
   if (!list.length) return `Without a fault, ${WORLDS[place].calm}. Pick a step with a red ring and break something, or let the machine look.`;
   const words = list.map((f) => {
     const [kind, where] = f.site.split(':'), [from, to] = where.split('>').map(short);
+    if (kind === 'crash' && where === base()) return 'the database died';
+    if (kind === 'lose' && where.split('>').includes(base())) return `a connection between ${from} and ${to} broke`;
     if (kind === 'crash') return f.value === 1 ? `the ${where} process died` : `the ${where} lost power`;
     return kind === 'lose' ? `a message from ${from} to ${to} got lost` : `a message from ${from} to ${to} was late`;
   });
@@ -137,12 +147,13 @@ const draw = () => {
   const x = (name) => (nodes().indexOf(name) + .5) * lane;
   const rows = [], y = [];
   let height = 0, before = 0;
+  const hasLines = run.steps.some((s) => s.line > 1);
   run.steps.forEach((s, i) => {
     if (s.at_us - before > 400_000) { rows.push(element('li', { className: 'gap', textContent: `${span(s.at_us - before)} later` })); height += row; }
     before = s.at_us;
     y.push(height + row / 2);
     height += row;
-    const button = element('button', { onclick: () => select(i), className: `${isFault(s) ? 'is-fault' : ''} ${s.chances.length ? 'can-fail' : ''}` }, element('time', { textContent: seconds(s.at_us) }), element('span', {}, element('b', { textContent: short(s.node) }), ` ${sentence(s)}`));
+    const button = element('button', { onclick: () => select(i), className: `${isFault(s) ? 'is-fault' : ''} ${s.chances.length ? 'can-fail' : ''}` }, element('time', { textContent: seconds(s.at_us) }), element('span', {}, element('b', { textContent: short(s.node) }), ...(hasLines && s.line ? [' ', element('i', { textContent: s.line, title: `Connection ${s.line}` })] : []), ` ${sentence(s)}`));
     rows.push(element('li', {}, button));
   });
   $('steps').replaceChildren(...rows);
@@ -187,6 +198,13 @@ const draw = () => {
   select(at, false);
 };
 
+/// Rows as lines, with ` | ` between the values and the names of the columns first.
+const table = (text) => {
+  const [head, ...rows] = text.split('\n').map((line) => line.split(' | '));
+  const row = (tag, cells) => element('tr', {}, ...cells.map((c) => element(tag, { textContent: c })));
+  return element('table', {}, row('th', head), ...(rows.length ? rows.map((r) => row('td', r)) : [element('tr', {}, element('td', { colSpan: head.length, textContent: 'no rows' }))]));
+};
+
 const select = (i, focus = true) => {
   at = Math.max(0, Math.min(i, run.steps.length - 1));
   const buttons = $('steps').querySelectorAll('button');
@@ -200,8 +218,9 @@ const select = (i, focus = true) => {
     return element('button', { textContent: text, ariaPressed: String(isOn), onclick: () => change(at, c, isOn ? 0 : value) });
   }));
   $('chances').replaceChildren(...(options.length ? options : [element('p', { textContent: 'No fault is possible at this step. Pick one with a red ring.' })]));
-  const disk = run.disks.filter((d) => d.node === 'shop' && d.step <= at).at(-1);
-  $('disk').replaceChildren(...(disk?.files.length ? disk.files.flatMap((f) => [element('dt', { textContent: f.name }), element('dd', { textContent: f.text || '(empty)' })]) : [element('p', { textContent: 'None.' })]));
+  const disk = run.disks.filter((d) => d.node === (base() ?? 'shop') && d.step <= at).at(-1);
+  $('kept').textContent = base() ? 'Tables, with all that is committed' : 'Files on the disk of the shop';
+  $('disk').replaceChildren(...(disk?.files.length ? disk.files.flatMap((f) => [element('dt', { textContent: f.name }), element('dd', {}, base() ? table(f.text) : f.text || '(empty)')]) : [element('p', { textContent: 'None.' })]));
 };
 
 /// Another past gives another future: faults before this step stay, and those after it go away with the time they were in.
@@ -228,7 +247,7 @@ const go = async () => {
 const show = () => {
   if (!nodes().includes(file)) file = 'shop';
   // The shop comes first: it is the one that can change.
-  $('files').replaceChildren(...['shop', ...nodes().filter((n) => n !== 'shop')].map((name) => element('button', { textContent: `${short(name)}.js`, ariaPressed: String(name === file), onclick: () => { file = name; show(); } })));
+  $('files').replaceChildren(...['shop', ...nodes().filter((n) => n !== 'shop')].map((name) => element('button', { textContent: name === base() ? 'schema.sql' : `${short(name)}.js`, ariaPressed: String(name === file), onclick: () => { file = name; show(); } })));
   $('packages').hidden = file !== 'shop';
   $('versions').hidden = $('note').hidden = file !== 'shop';
   $('versions').style.display = file === 'shop' ? '' : 'none';

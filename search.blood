@@ -79,6 +79,11 @@ priv fn Base.shrink(mut b: Base, faults: Vec<Fault>, why: str) -> (Vec<Fault>, u
         runs += tried
         if fewer is .Some(list) { best = list.clone(); at = 0 } else { at += 1 }
     }
+    if best.len() > 1 {
+        let (one, tried) = b.alone(why)
+        runs += tried
+        if one is .Some(f) { best = [f.clone()] }
+    }
     for i in 0..best.len() {
         for value in 1..best[i].value {
             let simpler = best.clone()
@@ -88,6 +93,21 @@ priv fn Base.shrink(mut b: Base, faults: Vec<Fault>, why: str) -> (Vec<Fault>, u
         }
     }
     (best, runs)
+}
+
+/// One fault that breaks the scenario by itself. Until a fault comes, every run is the calm one, so all places for it are there.
+priv fn Base.alone(mut b: Base, why: str) -> (Option<Fault>, u64) {
+    let runs: u64 = 1
+    for step in b.replay([]).steps {
+        for c in step.chances {
+            for value in 1..=(if c.site.starts_with("slow:") { SLOW_US.len } else { 1 }) {
+                let one = Fault { site: c.site.clone(), nth: c.nth, value }
+                runs += 1
+                if b.breaks([one.clone()], why) { return (.Some(one), runs) }
+            }
+        }
+    }
+    (.None, runs)
 }
 
 /// `faults` without the one at `at`, if that still breaks the scenario. A fault less can mean that a later one has to come

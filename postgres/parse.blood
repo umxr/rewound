@@ -924,7 +924,14 @@ priv fn create(mut p: Parser) -> Statement fails { Stop } {
         return .CreateEnum { name: called, labels }
     }
     if word(mut p, "view") { let called = named(mut p)?; let columns = names_if_any(mut p)?; need_word(mut p, "as")?; return .CreateView { name: called, columns, query: select(mut p)?, replaces } }
-    if word(mut p, "extension") { skip(mut p); return .Nothing("CREATE EXTENSION") }
+    if word(mut p, "extension") {
+        let _ = words(mut p, "if not exists")
+        let called = any_name(mut p)?
+        // Of these the functions for UUIDs are always here.
+        if called != "plpgsql" && called != "uuid-ossp" && called != "pgcrypto" { fail oops("0A000", "extension \"${called}\" is not available") }
+        skip(mut p)
+        return .Nothing("CREATE EXTENSION")
+    }
     for w in ["function", "procedure", "trigger", "materialized", "domain", "policy", "role", "user", "database", "rule", "publication"] { if is_word(p, w) { fail oops("0A000", "CREATE ${std.text.upper(w)} is not supported here") } }
     fail p.unexpected()
 }

@@ -37,10 +37,16 @@ export const schedules = [
   { name: 'order by with for update gives the old order', setup: 'create table a (id int primary key, n int); insert into a values (1, 1), (2, 2)', steps: ['1: begin', '1: update a set n = 9 where id = 1', '2: select * from a order by n for update', '1: commit', '2: select * from a order by n'] },
   { name: 'key columns lock more', setup: 'create table p (id int primary key, x int); create table c (p int references p); insert into p values (1, 1)', steps: ['1: begin', '1: update p set x = 5', '2: insert into c values (1)', '1: rollback', '1: begin', '1: update p set id = 2 where id = 5', '1: insert into p values (3, 3)', '2: insert into c values (3)', '1: commit'] },
 ];
-export async function play(pg, options, only) {
+/// What two servers have to agree on: answers that come at the same moment have no order, and numbers of processes are their own.
+export const clean = (log) => {
+  const out = []; let now = [];
+  for (const line of log) { if (/^\d>/.test(line)) { out.push(...now.sort(), line); now = []; } else now.push(line); }
+  return [...out, ...now.sort()].map((x) => x.replace(/transaction \d+|process \d+/gi, 'N').replace(/pivot \d+/, 'pivot N').replace(/typnamespace\)=\(n, \d+/, 'typnamespace)=(n, N'));
+};
+export async function play(pg, options, only = () => true) {
   const out = [];
-  for (const s of schedules) {
-    if (only && !s.name.includes(only)) continue;
+  for (const [i, s] of schedules.entries()) {
+    if (!only(s.name, i)) continue;
     const log = [], waits = {}, clients = {};
     const make = async id => { const c = new pg.Client({ ...options, user: 'postgres', database: 'postgres', options: '-c timezone=UTC', types: { getTypeParser: () => v => v } }); c.on('error', () => {}); await c.connect(); return clients[id] = c; };
     const first = await make('1');

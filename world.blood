@@ -49,7 +49,7 @@ pub struct Step {
     pub peer: str
     /// The number of the request that this step belongs to, from 1 on, or 0.
     pub message: u64
-    /// Which of the connections of its program to databases it is about, from 1 on, or 0.
+    /// Which of the connections to databases it is about, from 1 on, or 0.
     pub line: u64
     pub chances: Vec<Fault>
 }

@@ -115,6 +115,20 @@ index 1a022d5..987e1d7 100644
      let made = js_new(mut vm, CLASS_HANDLE, false, fields)?
      js_set_field(mut vm, listener_at(vm, made), HANDLE_READY, js_closure(mut vm, "", net_data(NET_READY, 0), [made], 2u8))
      .Some(made)
+diff --git a/pkg/bless/src/lib/net.blood b/pkg/bless/src/lib/net.blood
+index da782e0..22e936a 100644
+--- a/pkg/bless/src/lib/net.blood
++++ b/pkg/bless/src/lib/net.blood
+@@ -798,6 +798,9 @@ priv fn socket_destroy(mut vm: Vm, socket: Slot, handle: Slot, error: Slot, done
+         let lost = if val_is_nullish(error) { if had_handle { net_error(mut vm, "write", "ECANCELED", SLOT_UNDEF) } else { node_error_called(mut vm, "ERR_SOCKET_CLOSED_BEFORE_CONNECTION", []) ?? return SLOT_UNDEF } } else { error }
+         let _ = js_call(mut vm, waits, SLOT_UNDEF, [lost]) ?? return SLOT_UNDEF
+     }
++    // The socket below one with TLS goes with it.
++    let below = js_own(mut vm, socket, "_below") ?? SLOT_UNDEF
++    if !val_is_nullish(below) { let _ = js_call_method(mut vm, below, "destroy", []) ?? return SLOT_UNDEF }
+     net_emit_soon(mut vm, if had_handle { "later" } else { "nextTick" }, socket, "close", [val_bool(!val_is_nullish(error))])
+     let server = handle_get(mut vm, handle, HANDLE_SERVER)
+     if !val_is_undef(server) {
 diff --git a/pkg/bless/src/lib/path.blood b/pkg/bless/src/lib/path.blood
 index 18d219a..e7ef1ab 100644
 --- a/pkg/bless/src/lib/path.blood
@@ -150,6 +164,20 @@ index c9f7b23..6141b84 100644
      omap_heap_set(mut vm.heap, timer_table(mut vm), vm.strs, id, timer)
      let host = js_kept(mut vm, "timers host")
      let _ = js_call(mut vm, js_own(mut vm, host, "timer") ?? SLOT_UNDEF, SLOT_UNDEF, [id, js_field(mut vm, at, TIMER_MS)]) ?? return false
+diff --git a/pkg/bless/src/lib/tls.blood b/pkg/bless/src/lib/tls.blood
+index d8a0348..fb16263 100644
+--- a/pkg/bless/src/lib/tls.blood
++++ b/pkg/bless/src/lib/tls.blood
+@@ -152,7 +152,8 @@ priv fn tls_can(mut vm: Vm, options: Slot) -> bool needs { Js } {
+     let refused = tls_option(mut vm, options, "rejectUnauthorized") ?? return false
+     let server = tls_option(mut vm, options, "isServer") ?? return false
+     let cert = tls_option(mut vm, options, "cert") ?? return false
+-    if ops_truthy(vm, server) { return true }
++    // Rewound: the network is simulated, so there is no certificate to look at.
++    if ops_truthy(vm, server) || refused == SLOT_FALSE { return true }
+     let why = if refused == SLOT_FALSE { "Bless always checks certificates: give the one to trust as `ca` instead of `rejectUnauthorized: false`" } else if !val_is_nullish(cert) { "Certificates of clients are not supported by Bless" } else { return true }
+     let error = error_coded(mut vm, [js_text(mut vm, "ERR_NOT_SUPPORTED"), js_text(mut vm, why)]) ?? return false
+     vm_throw(mut vm, error)
 diff --git a/pkg/bless/src/runtime.blood b/pkg/bless/src/runtime.blood
 index 3914b00..13a4964 100644
 --- a/pkg/bless/src/runtime.blood

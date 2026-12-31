@@ -43,6 +43,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, 470px)
 #steps button:focus-visible { outline-offset: -2px; }
 #steps time { padding-left: 10px; font: 12px/var(--row) var(--mono); color: var(--faint); font-variant-numeric: tabular-nums; }
 #steps b { font-weight: 600; }
+#steps i { display: inline-block; min-width: 1.5em; border: 1px solid var(--faint); border-radius: 2px; font: 11px/1.4 var(--mono); text-align: center; }
 #steps button > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #steps .can-fail::after { content: ""; position: absolute; right: 10px; width: 9px; height: 9px; margin-top: calc(var(--row) / 2 - 4.5px); border: 1.5px solid var(--fault); border-radius: 50%; }
 #steps .is-fault.can-fail::after { background: var(--fault); }
@@ -67,6 +68,9 @@ h3 { margin: 18px 0 6px; font-size: 14px; font-weight: 600; color: var(--faint);
 dl { margin: 0; font: 13px/1.6 var(--mono); }
 dt { float: left; margin-right: 1.5ch; }
 dd { margin: 0; overflow-wrap: anywhere; }
+dd table { clear: left; border-collapse: collapse; margin: 0 0 10px; }
+dd th, dd td { padding: 1px 2ch 1px 0; text-align: left; font-weight: 400; border-bottom: 1px solid var(--grid); }
+dd th { color: var(--faint); }
 dl p { margin: 0; color: var(--faint); font: 15px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; }
 
 .files { display: flex; }
@@ -86,6 +90,7 @@ footer { margin-top: 36px; max-width: 72ch; color: var(--faint); font-size: 14px
   #here { position: sticky; bottom: 0; z-index: 3; margin: -16px calc(-1 * clamp(16px, 4vw, 56px)) 0; padding: 12px clamp(16px, 4vw, 56px) 14px; background: var(--paper); border-top: 1px solid var(--faint); }
   #here h2 { font-size: 16px; margin-bottom: 8px; }
   #here h3 { margin: 10px 0 2px; }
+  #here dl { max-height: 17vh; overflow: auto; }
 }
 @media (max-width: 560px) {
   :root { --lane: 50px; --time: 54px; }

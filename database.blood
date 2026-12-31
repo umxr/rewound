@@ -8,7 +8,7 @@ priv struct Line {
     from_life: u64
     /// What the program calls it.
     id: u64
-    /// Which one of this program it is, from 1 on.
+    /// Which one of this world it is, from 1 on.
     number: u64
     to: u64
     to_life: u64
@@ -74,9 +74,7 @@ fn World.ask_database(mut w: World, node: u64, ask: Ask, args: [std.json.Value])
     let bytes = std.enc.base64_decode_vec(text_at(args, 1), .Standard) ?? []
     let to = w.node_named(host) ?? return
     let line = w.line_of(node, ask.id) ?? {
-        let number: u64 = 1
-        for l in w.lines { if l.from == node { number += 1 } }
-        w.lines.push(Line { from: node, from_life: w.nodes[node].life, id: ask.id, number, to, to_life: w.nodes[to].life, session: .None, is_open: true, is_left: false, there_us: 0, here_us: 0, asked: [], names: Map.new() })
+        w.lines.push(Line { from: node, from_life: w.nodes[node].life, id: ask.id, number: w.lines.len() + 1, to, to_life: w.nodes[to].life, session: .None, is_open: true, is_left: false, there_us: 0, here_us: 0, asked: [], names: Map.new() })
         w.lines.len() - 1
     }
     if !w.lines[line].is_open { return }
