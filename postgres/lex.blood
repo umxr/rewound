@@ -1,0 +1,132 @@
+/// SQL text as tokens.
+namespace postgres
+
+@derive(Eq)
+pub enum Token {
+    /// A word in small letters, or one between double quotes, which is never a keyword.
+    Word(str),
+    Quoted(str),
+    Text(str),
+    Number(str),
+    Param(u64),
+    /// An operator or a mark, such as `(` and `->>`.
+    Mark(str),
+    End,
+}
+pub struct Lexeme { token: Token, at: u64, end: u64 }
+
+priv const OPERATOR: str = "+-*/<>=~!@#%^&|?"
+
+priv fn is_word_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
+
+fn lex(sql: str) -> Vec<Lexeme> fails { Stop } {
+    let out: Vec<Lexeme> = []
+    let at: u64 = 0
+    let n = sql.len()
+    loop {
+        // Space and comments, which can hold comments.
+        while at < n {
+            let b = sql.byte(at)
+            if std.text.is_ascii_space(b) || b == 11 { at += 1 }
+            else if sql.matches_at(at, "--") { at = sql.find_from("\n", at) ?? n }
+            else if sql.matches_at(at, "/*") {
+                let depth: u64 = 1
+                let from = at
+                at += 2
+                while depth > 0 {
+                    if at >= n { fail syntax("unterminated /* comment", from) }
+                    if sql.matches_at(at, "/*") { depth += 1; at += 2 } else if sql.matches_at(at, "*/") { depth -= 1; at += 2 } else { at += 1 }
+                }
+            } else { break }
+        }
+        let from = at
+        if at >= n { out.push(Lexeme { token: .End, at, end: at }); return out }
+        let b = sql.byte(at)
+        let next: u8 = if at + 1 < n { sql.byte(at + 1) } else { 0 }
+        let token: Token = if b == '\'' {
+            .Text(quoted(sql, mut at, false)?)
+        } else if (b == 'e' || b == 'E') && next == '\'' {
+            at += 1
+            .Text(quoted(sql, mut at, true)?)
+        } else if b == '"' {
+            at += 1
+            let word = ""
+            while true {
+                let end = sql.find_from("\"", at) ?? fail syntax("unterminated quoted identifier", from)
+                word.push(sql[at..end])
+                at = end + 1
+                if at < n && sql.byte(at) == '"' { word.push("\""); at += 1 } else { break }
+            }
+            .Quoted(word)
+        } else if is_word_start(b) {
+            while at < n && (is_word_start(sql.byte(at)) || std.text.is_ascii_digit(sql.byte(at)) || sql.byte(at) == '$') { at += 1 }
+            .Word(std.text.lower(sql[from..at]))
+        } else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(next)) {
+            while at < n && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+            if at < n && sql.byte(at) == '.' && !sql.matches_at(at, "..") { at += 1; while at < n && std.text.is_ascii_digit(sql.byte(at)) { at += 1 } }
+            if at < n && (sql.byte(at) == 'e' || sql.byte(at) == 'E') {
+                let power = at + 1
+                if power < n && (sql.byte(power) == '-' || sql.byte(power) == '+') { power += 1 }
+                if power < n && std.text.is_ascii_digit(sql.byte(power)) { at = power; while at < n && std.text.is_ascii_digit(sql.byte(at)) { at += 1 } }
+            }
+            if at < n && is_word_start(sql.byte(at)) { fail syntax("trailing junk after numeric literal at or near \"${sql[from..at + 1]}\"", from) }
+            .Number(sql[from..at].clone())
+        } else if b == '$' && std.text.is_ascii_digit(next) {
+            at += 1
+            while at < n && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+            .Param(std.num.parse_u64(sql[from + 1..at]) ?? 0)
+        } else if b == '$' {
+            let end = sql.find_from("$", at + 1) ?? fail syntax("syntax error at or near \"$$\"", from)
+            let tag = sql[at..end + 1].clone()
+            let close = sql.find_from(tag, end + 1) ?? fail syntax("unterminated dollar-quoted string", from)
+            at = close + tag.len()
+            .Text(sql[end + 1..close].clone())
+        } else if sql.matches_at(at, "::") || sql.matches_at(at, ":=") { at += 2; .Mark(sql[from..at].clone()) }
+        else if OPERATOR.find_byte_from(0, { c => c == b }) is .Some(_) {
+            while at < n && (OPERATOR.find_byte_from(0, { c => c == sql.byte(at) }) is .Some(_)) && !(at > from && (sql.matches_at(at, "--") || sql.matches_at(at, "/*"))) { at += 1 }
+            // `a=-1` is `a = -1`: only with one of these marks can an operator end in a sign.
+            while at > from + 1 && (sql.byte(at - 1) == '-' || sql.byte(at - 1) == '+') {
+                let has_special = false
+                for i in from..at { if "~!@#%^&|?".find_byte_from(0, { c => c == sql.byte(i) }) is .Some(_) { has_special = true } }
+                if has_special { break }
+                at -= 1
+            }
+            .Mark(if sql[from..at] == "!=" { "<>" } else { sql[from..at].clone() })
+        } else if b < 128 { at += 1; .Mark(sql[from..at].clone()) } else { fail syntax("syntax error", from) }
+        out.push(Lexeme { token, at: from, end: at })
+    }
+}
+
+/// The text from the quote at `at` on. Two texts with only a line break between them are one.
+priv fn quoted(sql: str, mut at: u64, has_escapes: bool) -> str fails { Stop } {
+    let from = at
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while true {
+        if at >= sql.len() { fail syntax("unterminated quoted string", from) }
+        let b = sql.byte(at)
+        at += 1
+        if b == '\'' {
+            if at < sql.len() && sql.byte(at) == '\'' { out.push_byte(b); at += 1; continue }
+            break
+        }
+        if b != '\\' || !has_escapes { out.push_byte(b); continue }
+        if at >= sql.len() { fail syntax("unterminated quoted string", from) }
+        let c = sql.byte(at)
+        at += 1
+        match c {
+            'n' => out.push_byte(10), 't' => out.push_byte(9), 'r' => out.push_byte(13), 'b' => out.push_byte(8), 'f' => out.push_byte(12),
+            'x' | 'u' | 'U' => {
+                let most: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+                let start = at
+                while at < sql.len() && at - start < most && std.text.is_ascii_hexdigit(sql.byte(at)) { at += 1 }
+                let code = (std.num.parse_u64_radix(sql[start..at], 16) ?? 0).to_u32()
+                if c == 'x' { out.push_byte(code.to_u8()) } else { let _ = out.push_scalar(code) }
+            }
+            _ => out.push_byte(c),
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn syntax(message: str, at: u64) -> Stop { .Error(Oops { code: "42601", message: message.clone(), at: at + 1 }) }

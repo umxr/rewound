@@ -1,0 +1,439 @@
+/// What changes the tables themselves, and not their rows.
+///
+/// Such a statement first takes its locks and runs its queries, and only then changes something: so it can wait and run again.
+namespace postgres
+
+/// Keeps a table as it is for an undo.
+priv fn keep_table(mut db: Db, x: Run, i: u64) { let table = db.tables[i].clone(); db.sessions[x.session].xact.undo.push(.TableWas { at: i, table }); db.version += 1 }
+priv fn notice(mut x: Run, code: str, move message: str) { x.notices.push(Oops { code: code.clone(), message }) }
+priv fn schema_of(n: Named) -> str { if n.schema == "" { "public" } else { n.schema.clone() } }
+priv fn lock_whole(mut db: Db, mut x: Run, n: Named) -> u64 fails { Stop } {
+    let i = find_table(db, x.xid, n.schema, n.name) ?? fail no_table(n)
+    opened(mut db, mut x, db.tables[i].oid, ACCESS_EXCLUSIVE)?
+}
+
+/// Whether the name is taken. Two transactions that make one table at the same time collide in `pg_type`, as in PostgreSQL:
+/// `IF NOT EXISTS` does not help, because the second could not see the first.
+priv fn is_taken(mut db: Db, mut x: Run, n: Named) -> bool fails { Stop } {
+    let schema = schema_of(n)
+    if db.schemas.find_index({ s => s == schema }) is .None { fail .Error(Oops { code: "3F000", message: "schema \"${schema}\" does not exist", at: n.at + 1 }) }
+    let has_waited = x.replayed() is .Some(_)
+    if find_table(db, x.xid, schema, n.name) is .Some(_) || find_sequence(db, schema, n.name) is .Some(_) {
+        if has_waited { fail .Error(Oops { code: "23505", message: "duplicate key value violates unique constraint \"pg_type_typname_nsp_index\"", detail: "Key (typname, typnamespace)=(${n.name}, 2200) already exists.", constraint: "pg_type_typname_nsp_index" }) }
+        return true
+    }
+    for t in db.tables { if t.name == n.name && t.schema == schema && !t.is_dropped && t.made_by != 0 && t.made_by != x.xid {
+        let other = t.made_by
+        if !has_waited { x.record(.Version(.None)) }
+        fail wait_for(mut db, x, [other], .None)
+    } }
+    false
+}
+
+/// `t_a_b_key`, or with a number behind it if there is one already.
+priv fn free_name(db: Db, base: str) -> str {
+    let n: u64 = 0
+    while true {
+        let called = if n == 0 { base.clone() } else { "${base}${n}" }
+        let is_used = false
+        for t in db.tables { if !t.is_dropped && t.dropped_by == 0 { if t.name == called { is_used = true }; for i in t.indexes { if i.name == called { is_used = true } }; for f in t.foreigns { if f.name == called { is_used = true } }; for c in t.checks { if c.name == called { is_used = true } } } }
+        for s in db.sequences { if !s.is_dropped && s.name == called { is_used = true } }
+        if !is_used { return called }
+        n += 1
+    }
+    base.clone()
+}
+priv fn column_of(t: Table, name: str) -> u64 fails { Stop } {
+    for i in 0..t.columns.len() { if t.columns[i].name == name && !t.columns[i].is_dropped { return i } }
+    fail oops("42703", "column \"${name}\" of relation \"${t.name}\" does not exist")
+}
+priv fn columns_of(t: Table, names: [str], what: str) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = []
+    for n in names {
+        let at: Option<u64> = .None
+        for i in 0..t.columns.len() { if t.columns[i].name == n && !t.columns[i].is_dropped { at = .Some(i) } }
+        out.push(at ?? fail oops("42703", "column \"${n}\" ${what}"))
+    }
+    out
+}
+
+fn new_sequence(mut db: Db, x: Run, schema: str, name: str, start: i64, step: i64, owner: u32) -> u32 {
+    let oid = next_oid(mut db)
+    db.sequences.push(Sequence { oid, schema: schema.clone(), name: name.clone(), value: start, step, start, is_called: false, owner, made_by: x.xid })
+    db.sessions[x.session].xact.undo.push(.SequenceMade(db.sequences.len() - 1))
+    oid
+}
+priv fn next_of(oid: u32, ty: u32) -> Ex { let it: Ex = .Call { name: "nextval", args: [.Const(.Int(oid.to_i64()))], types: [REGCLASS], ty: INT8, is_strict: true }; if ty == INT8 { it } else { .Cast { it, from: INT8, to: ty, mod: -1, is_explicit: true } } }
+
+/// Adds a column to a table, without the rows.
+priv fn add_column(mut db: Db, mut x: Run, i: u64, d: ColumnDef) fails { Stop } {
+    for c in db.tables[i].columns { if c.name == d.name && !c.is_dropped { fail oops("42701", "column \"${d.name}\" ${if db.tables[i].made_by == x.xid { "specified more than once" } else { "of relation \"${db.tables[i].name}\" already exists" }}") } }
+    let serial: Option<u32> = match d.ty.name { "serial" | "serial4" => .Some(INT4), "bigserial" | "serial8" => .Some(INT8), "smallserial" | "serial2" => .Some(INT2), _ => .None }
+    let (ty, mod): (u32, i64) = match serial { .Some(t) => (t, -1), .None => resolve_type(db, d.ty, d.at)? }
+    let c = Column { name: d.name.clone(), ty, mod, is_required: d.is_required || serial is .Some(_), default_text: d.default_text.clone(), identity: d.identity }
+    if serial is .Some(_) || d.identity is .Some(_) {
+        let (schema, table, owner) = (db.tables[i].schema.clone(), db.tables[i].name.clone(), db.tables[i].oid)
+        let called = free_name(db, "${table}_${d.name}_seq")
+        let oid = new_sequence(mut db, x, schema, called, 1, 1, owner)
+        c.default = .Some(next_of(oid, ty))
+        c.default_text = "nextval('${called}'::regclass)"
+    }
+    if d.default is .Some(e) { c.default = .Some(column_value(db, e, c)?) }
+    db.tables[i].columns.push(c)
+    if d.generated is .Some(e) {
+        let at = db.tables[i].columns.len() - 1
+        let made = row_value(db, db.tables[i], e, db.tables[i].columns[at], .Assign)?
+        db.tables[i].columns[at].default = .Some(made)
+        db.tables[i].columns[at].is_generated = true
+    }
+}
+
+priv fn add_index(mut db: Db, mut x: Run, i: u64, move index: Index) fails { Stop } {
+    if index.is_unique {
+        // Each pair of rows that others can see has to differ.
+        let seen: Set<str> = Set.new()
+        for v in 0..db.tables[i].versions.len() {
+            if !is_now(db, x, db.tables[i].versions[v]) { continue }
+            let values = full_row(db, i, v)
+            let .Some(key) = index_key(mut db, mut x, index, values)? else { continue }
+            let text = std.text.join(["${k.is_null()}${k.to_text(TEXT)}\0" for k in key], "")
+            if !seen.insert(text) {
+                let t = db.tables[i]
+                let names = [ex_text(db, t, k) for k in index.keys]
+                fail .Error(Oops { code: "23505", message: "could not create unique index \"${index.name}\"", detail: "Key (${std.text.join(names, ", ")})=(${std.text.join([if index.columns[k] == NO_COLUMN { key[k].to_text(TEXT) } else { show_value(db, key[k], t.columns[index.columns[k]].ty) } for k in 0..key.len()], ", ")}) is duplicated.", table: t.name.clone(), constraint: index.name.clone() })
+            }
+        }
+    }
+    db.tables[i].indexes.push(index)
+}
+/// Whether a version is what its row is now.
+priv fn is_now(db: Db, x: Run, v: Version) -> bool { !v.is_dead && (v.xmin == x.xid || is_committed(db, v.xmin)) && (v.xmax == 0 || (v.xmax != x.xid && !is_committed(db, v.xmax))) }
+
+priv fn add_constraint(mut db: Db, mut x: Run, i: u64, c: NamedConstraint) fails { Stop } {
+    let name = db.tables[i].name.clone()
+    if c.name != "" { for o in constraints_of(db, i) { if o.name == c.name { fail oops("42710", "constraint \"${c.name}\" for relation \"${name}\" already exists") } } }
+    match c.it {
+        .Unique { columns, is_primary, nulls_are_equal } => {
+            let at = columns_of(db.tables[i], columns, "named in key does not exist")?
+            if is_primary {
+                for o in db.tables[i].indexes { if o.is_primary { fail oops("42P16", "multiple primary keys for table \"${name}\" are not allowed") } }
+                for a in at { if !db.tables[i].columns[a].is_required { must_have(mut db, x, i, a)?; db.tables[i].columns[a].is_required = true } }
+            }
+            let called = if c.name != "" { c.name.clone() } else if is_primary { free_name(db, "${name}_pkey") } else { free_name(db, "${name}_${std.text.join(columns, "_")}_key") }
+            let oid = next_oid(mut db)
+            add_index(mut db, mut x, i, Index { oid, name: called, keys: [.Col { up: 0, at: a } for a in at], columns: at, where: .None, is_unique: true, is_primary, nulls_are_equal, is_constraint: true })?
+        }
+        .Check { it, text } => {
+            let t = row_expression(db, db.tables[i], it)?
+            if t.ty != BOOL { fail oops("42804", "argument of CHECK must be type boolean, not type ${type_text(db, t.ty)}") }
+            let used: Vec<u64> = []
+            columns_in(t.ex, mut used)
+            let called = if c.name != "" { c.name.clone() } else { free_name(db, if used.len() == 1 { "${name}_${db.tables[i].columns[used[0]].name}_check" } else { "${name}_check" }) }
+            for v in 0..db.tables[i].versions.len() {
+                if !is_now(db, x, db.tables[i].versions[v]) { continue }
+                x.frames.push(Frame { row: full_row(db, i, v), ids: [] })
+                if eval(mut db, mut x, t.ex)? is .Bool(false) { fail .Error(Oops { code: "23514", message: "check constraint \"${called}\" of relation \"${name}\" is violated by some row", table: name, constraint: called }) }
+                let _: Option<Frame> = try x.frames.pop()
+            }
+            db.tables[i].checks.push(Check { name: called, it: t.ex, text: text.clone() })
+        }
+        .Foreign { columns, table, others, on_delete, on_update, is_deferred } => {
+            let at = columns_of(db.tables[i], columns, "referenced in foreign key constraint does not exist")?
+            let p = find_table(db, x.xid, table.schema, table.name) ?? fail no_table(table)
+            let parent = db.tables[p]
+            let to: Vec<u64> = if others.is_empty() {
+                let k = parent.indexes.find_index({ o => o.is_primary }) ?? fail oops("42704", "there is no primary key for referenced table \"${parent.name}\"")
+                parent.indexes[k].columns.clone()
+            } else { columns_of(parent, others, "referenced in foreign key constraint does not exist")? }
+            if to.len() != at.len() { fail oops("42830", "number of referencing and referenced columns for foreign key disagree") }
+            let has_key = false
+            for o in parent.indexes { if o.is_unique && o.where is .None && o.columns.len() == to.len() { let is_all = true; for k in to { if !o.columns.contains(k) { is_all = false } }; if is_all { has_key = true } } }
+            if !has_key { fail oops("42830", "there is no unique constraint matching given keys for referenced table \"${parent.name}\"") }
+            for k in 0..at.len() {
+                let (a, b) = (db.tables[i].columns[at[k]].ty, parent.columns[to[k]].ty)
+                if a != b && !(can_cast(a, b, .Implicit) || can_cast(b, a, .Implicit)) { fail .Error(Oops { code: "42804", message: "foreign key constraint \"${if c.name != "" { c.name.clone() } else { "${name}_${std.text.join(columns, "_")}_fkey" }}\" cannot be implemented", detail: "Key columns \"${columns[k]}\" of the referencing table and \"${parent.columns[to[k]].name}\" of the referenced table are of incompatible types: ${type_text(db, a)} and ${type_text(db, b)}." }) }
+            }
+            let called = if c.name != "" { c.name.clone() } else { free_name(db, "${name}_${std.text.join(columns, "_")}_fkey") }
+            db.tables[i].foreigns.push(Foreign { name: called, columns: at, table: parent.oid, others: to, on_delete, on_update, is_deferred })
+            let f = db.tables[i].foreigns.len() - 1
+            for v in 0..db.tables[i].versions.len() { if is_now(db, x, db.tables[i].versions[v]) { let values = full_row(db, i, v); x.later.push(.Child { table: i, foreign: f, values }) } }
+        }
+    }
+}
+priv fn must_have(mut db: Db, x: Run, i: u64, column: u64) fails { Stop } {
+    for v in 0..db.tables[i].versions.len() { if is_now(db, x, db.tables[i].versions[v]) && full_row(db, i, v)[column].is_null() { fail .Error(Oops { code: "23502", message: "column \"${db.tables[i].columns[column].name}\" of relation \"${db.tables[i].name}\" contains null values", table: db.tables[i].name.clone(), column: db.tables[i].columns[column].name.clone() }) } }
+}
+/// Every version gets a new value in one column.
+priv fn rewrite(mut db: Db, mut x: Run, i: u64, column: u64, e: Ex) fails { Stop } {
+    for v in 0..db.tables[i].versions.len() {
+        if db.tables[i].versions[v].is_dead { continue }
+        let row = full_row(db, i, v)
+        x.frames.push(Frame { row: row.clone(), ids: [] })
+        row[column] = eval(mut db, mut x, e)?
+        let _: Option<Frame> = try x.frames.pop()
+        db.tables[i].versions[v].values = row
+    }
+}
+
+/// Runs a statement that changes the schema. The result is what the client gets as an answer.
+fn define(mut db: Db, mut x: Run, s: Statement) -> str fails { Stop } {
+    match s {
+        .CreateTable { name, columns, constraints, if_missing, from } => {
+            if is_taken(mut db, mut x, name)? { if !if_missing { fail oops("42P07", "relation \"${name.name}\" already exists") }; notice(mut x, "42P07", "relation \"${name.name}\" already exists, skipping"); return "CREATE TABLE" }
+            let rows: Vec<Vec<Datum>> = []
+            let table = Table { oid: 0, schema: schema_of(name), name: name.name.clone(), columns: [], made_by: x.xid }
+            if from is .Some(q) {
+                let a = Ana.new(x.xid, [])
+                let plan = query(mut a, db, q)?
+                settle(mut a, db, mut plan)?
+                rows = query_rows(mut db, mut x, plan)?
+                for o in plan.out { table.columns.push(Column { name: o.name.clone(), ty: o.ty, mod: o.mod }) }
+            }
+            table.oid = next_oid(mut db)
+            db.tables.push(table)
+            db.version += 1
+            let i = db.tables.len() - 1
+            db.sessions[x.session].xact.undo.push(.TableMade(i))
+            lock_table(mut db, mut x, db.tables[i].oid, ACCESS_EXCLUSIVE, false)?
+            for c in columns { add_column(mut db, mut x, i, c)? }
+            // Keys come first, because a foreign key can point to its own table.
+            for is_foreign in [false, true] { for c in constraints { if (c.it is .Foreign { .. }) == is_foreign { add_constraint(mut db, mut x, i, c)? } } }
+            if from is .Some(_) { for r in rows { let _ = store(mut db, mut x, i, r, 0, .None)? }; return "SELECT ${rows.len()}" }
+            "CREATE TABLE"
+        }
+        .CreateIndex { name, table, keys, where, is_unique, if_missing, nulls_are_equal } => {
+            let i = find_table(db, x.xid, table.schema, table.name) ?? fail no_table(table)
+            lock_table(mut db, mut x, db.tables[i].oid, SHARE, false)?
+            if name != "" { for t in db.tables { if !t.is_dropped && t.dropped_by == 0 { for o in t.indexes { if o.name == name { if !if_missing { fail oops("42P07", "relation \"${name}\" already exists") }; notice(mut x, "42P07", "relation \"${name}\" already exists, skipping"); return "CREATE INDEX" } } } } }
+            let made: Vec<Ex> = []
+            let columns: Vec<u64> = []
+            let words: Vec<str> = []
+            for k in keys {
+                let e = row_expression(db, db.tables[i], k)?
+                match e.ex { .Col { up: 0, at } => { columns.push(at); words.push(db.tables[i].columns[at].name.clone()) }, .Call { name: f, .. } => { columns.push(NO_COLUMN); words.push(f.clone()) }, _ => { columns.push(NO_COLUMN); words.push("expr") } }
+                made.push(e.ex)
+            }
+            let only: Option<Ex> = match where { .Some(w) => .Some(row_expression(db, db.tables[i], w)?.ex), .None => .None }
+            let called = if name != "" { name.clone() } else { free_name(db, "${db.tables[i].name}_${std.text.join(words, "_")}_idx") }
+            keep_table(mut db, x, i)
+            let oid = next_oid(mut db)
+            add_index(mut db, mut x, i, Index { oid, name: called, keys: made, columns, where: only, is_unique, is_primary: false, nulls_are_equal, is_constraint: false })?
+            "CREATE INDEX"
+        }
+        .CreateSequence { name, start, step, if_missing } => {
+            if is_taken(mut db, mut x, name)? { if !if_missing { fail oops("42P07", "relation \"${name.name}\" already exists") }; notice(mut x, "42P07", "relation \"${name.name}\" already exists, skipping") } else { let _ = new_sequence(mut db, x, schema_of(name), name.name, start, step, 0) }
+            "CREATE SEQUENCE"
+        }
+        .CreateSchema { name, if_missing } => {
+            if db.schemas.find_index({ o => o == name }) is .Some(_) { if !if_missing { fail oops("42P06", "schema \"${name}\" already exists") }; notice(mut x, "42P06", "schema \"${name}\" already exists, skipping") }
+            else { db.schemas.push(name.clone()); db.sessions[x.session].xact.undo.push(.SchemaMade(name.clone())) }
+            "CREATE SCHEMA"
+        }
+        .CreateEnum { name, labels } => {
+            if find_enum(db, name.name) is .Some(_) { fail oops("42710", "type \"${name.name}\" already exists") }
+            let oid = next_oid(mut db)
+            db.enums.push(Enum { oid, schema: schema_of(name), name: name.name.clone(), labels: labels.clone() })
+            db.sessions[x.session].xact.undo.push(.EnumMade(db.enums.len() - 1))
+            db.version += 1
+            "CREATE TYPE"
+        }
+        .AddLabel { name, label, if_missing } => {
+            let i = find_enum(db, name.name) ?? fail oops("42704", "type \"${name.name}\" does not exist")
+            if db.enums[i].labels.find_index({ l => l == label }) is .Some(_) { if !if_missing { fail oops("42710", "enum label \"${label}\" already exists") }; notice(mut x, "42710", "enum label \"${label}\" already exists, skipping") }
+            else { let it = db.enums[i].clone(); db.sessions[x.session].xact.undo.push(.EnumWas { at: i, it }); db.enums[i].labels.push(label.clone()); db.version += 1 }
+            "ALTER TYPE"
+        }
+        .CreateView { name, columns, query: q, replaces } => {
+            let a = Ana.new(x.xid, [])
+            let plan = query(mut a, db, q)?
+            settle(mut a, db, mut plan)?
+            let old = find_table(db, x.xid, name.schema, name.name)
+            if old is .Some(i) { if !replaces || db.tables[i].view is .None { fail oops("42P07", "relation \"${name.name}\" already exists") }; let _ = opened(mut db, mut x, db.tables[i].oid, ACCESS_EXCLUSIVE)?; keep_table(mut db, x, i); db.tables[i].is_dropped = true }
+            let oid = match old { .Some(i) => db.tables[i].oid, .None => next_oid(mut db) }
+            if old is .Some(i) { db.tables[i].oid = 0 }
+            let shown = [Column { name: if i < columns.len() { columns[i].clone() } else { plan.out[i].name.clone() }, ty: plan.out[i].ty, mod: plan.out[i].mod } for i in 0..plan.out.len()]
+            db.tables.push(Table { oid, schema: schema_of(name), name: name.name.clone(), columns: shown, view: .Some(q.clone()), view_columns: columns.clone(), made_by: x.xid })
+            db.sessions[x.session].xact.undo.push(.TableMade(db.tables.len() - 1))
+            db.version += 1
+            "CREATE VIEW"
+        }
+        .Drop { kind, names, if_exists, cascades } => { for n in names { drop_one(mut db, mut x, kind, n, if_exists, cascades, names)? }; "DROP ${std.text.upper(kind)}" }
+        .AlterTable { name, if_exists, changes } => {
+            if find_table(db, x.xid, name.schema, name.name) is .None {
+                // `ALTER TABLE` can also rename a sequence or an index.
+                if if_exists { notice(mut x, "42P01", "relation \"${name.name}\" does not exist, skipping"); return "ALTER TABLE" }
+            }
+            let i = lock_whole(mut db, mut x, name)?
+            for c in changes { if c is .AddConstraint(n) { if n.it is .Foreign { table, .. } { let p = find_table(db, x.xid, table.schema, table.name) ?? fail no_table(table); let _ = opened(mut db, mut x, db.tables[p].oid, 6)? } } }
+            keep_table(mut db, x, i)
+            for c in changes { alter_one(mut db, mut x, i, c)? }
+            "ALTER TABLE"
+        }
+        .Truncate { tables, restarts, cascades } => {
+            let list: Vec<u64> = []
+            for n in tables { list.push(lock_whole(mut db, mut x, n)?) }
+            let k: u64 = 0
+            while k < list.len() {
+                let oid = db.tables[list[k]].oid
+                for c in 0..db.tables.len() {
+                    if db.tables[c].is_dropped || list.contains(c) { continue }
+                    if db.tables[c].foreigns.find_index({ f => f.table == oid }) is .None { continue }
+                    if !cascades { fail .Error(Oops { code: "0A000", message: "cannot truncate a table referenced in a foreign key constraint", detail: "Table \"${db.tables[c].name}\" references \"${db.tables[list[k]].name}\".", hint: "Truncate table \"${db.tables[c].name}\" at the same time, or use TRUNCATE ... CASCADE." }) }
+                    notice(mut x, "00000", "truncate cascades to table \"${db.tables[c].name}\"")
+                    list.push(opened(mut db, mut x, db.tables[c].oid, ACCESS_EXCLUSIVE)?)
+                }
+                k += 1
+            }
+            for i in list {
+                for v in 0..db.tables[i].versions.len() { if is_now(db, x, db.tables[i].versions[v]) { end_version(mut db, mut x, i, v) } }
+                if restarts { for s in 0..db.sequences.len() { if db.sequences[s].owner == db.tables[i].oid { let sequence = db.sequences[s].clone(); db.sessions[x.session].xact.undo.push(.SequenceWas { at: s, sequence }); db.sequences[s].value = db.sequences[s].start; db.sequences[s].is_called = false } } }
+            }
+            "TRUNCATE TABLE"
+        }
+        _ => fail oops("0A000", "this statement is not supported here"),
+    }
+}
+
+priv fn drop_table(mut db: Db, mut x: Run, i: u64) {
+    keep_table(mut db, x, i)
+    db.tables[i].dropped_by = x.xid
+    let oid = db.tables[i].oid
+    for s in 0..db.sequences.len() { if db.sequences[s].owner == oid && !db.sequences[s].is_dropped { let sequence = db.sequences[s].clone(); db.sessions[x.session].xact.undo.push(.SequenceWas { at: s, sequence }); db.sequences[s].is_dropped = true } }
+}
+priv fn cascade_notice(mut x: Run, gone: Vec<str>) { if gone.len() == 1 { notice(mut x, "00000", "drop cascades to ${gone[0]}") } else if gone.len() > 1 { x.notices.push(Oops { code: "00000", message: "drop cascades to ${gone.len()} other objects", detail: std.text.join(["drop cascades to ${g}" for g in gone], "\n") }) } }
+priv fn drop_one(mut db: Db, mut x: Run, kind: str, n: Named, if_exists: bool, cascades: bool, all: [Named]) fails { Stop } {
+    match kind {
+        "table" | "view" => {
+            let found = find_table(db, x.xid, n.schema, n.name)
+            if found is .None { if !if_exists { fail oops("42P01", "${kind} \"${n.name}\" does not exist") }; notice(mut x, "00000", "${kind} \"${n.name}\" does not exist, skipping"); return }
+            let i = lock_whole(mut db, mut x, n)?
+            if (db.tables[i].view is .Some(_)) != (kind == "view") { fail oops("42809", "\"${n.name}\" is not a ${kind}") }
+            let oid = db.tables[i].oid
+            let lines: Vec<str> = []
+            let gone: Vec<str> = []
+            for c in 0..db.tables.len() {
+                if c == i || db.tables[c].is_dropped || db.tables[c].dropped_by == x.xid || all.find_index({ o => o.name == db.tables[c].name }) is .Some(_) { continue }
+                let is_view = match db.tables[c].view { .Some(v) => mentions(v, n.name), .None => false }
+                if is_view { lines.push("view ${db.tables[c].name} depends on ${kind} ${n.name}"); gone.push("view ${db.tables[c].name}") }
+                for f in db.tables[c].foreigns { if f.table == oid { lines.push("constraint ${f.name} on table ${db.tables[c].name} depends on table ${n.name}"); gone.push("constraint ${f.name} on table ${db.tables[c].name}") } }
+                if !cascades || (!is_view && db.tables[c].foreigns.find_index({ f => f.table == oid }) is .None) { continue }
+                if is_view { drop_table(mut db, mut x, c); continue }
+                keep_table(mut db, x, c)
+                db.tables[c].foreigns.retain({ f => f.table != oid })
+            }
+            if !cascades && !lines.is_empty() { fail .Error(Oops { code: "2BP01", message: "cannot drop ${kind} ${n.name} because other objects depend on it", detail: std.text.join(lines, "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." }) }
+            cascade_notice(mut x, gone)
+            drop_table(mut db, mut x, i)
+        }
+        "index" => {
+            for i in 0..db.tables.len() {
+                if db.tables[i].is_dropped { continue }
+                let .Some(k) = db.tables[i].indexes.find_index({ o => o.name == n.name }) else { continue }
+                if db.tables[i].indexes[k].is_constraint { fail .Error(Oops { code: "2BP01", message: "cannot drop index ${n.name} because constraint ${n.name} on table ${db.tables[i].name} requires it", hint: "You can drop constraint ${n.name} on table ${db.tables[i].name} instead." }) }
+                let _ = opened(mut db, mut x, db.tables[i].oid, ACCESS_EXCLUSIVE)?
+                keep_table(mut db, x, i)
+                let _: Option<Index> = try db.tables[i].indexes.remove(k)
+                return
+            }
+            if !if_exists { fail oops("42704", "index \"${n.name}\" does not exist") }
+            notice(mut x, "00000", "index \"${n.name}\" does not exist, skipping")
+        }
+        "sequence" => match find_sequence(db, n.schema, n.name) {
+            .Some(s) => { let sequence = db.sequences[s].clone(); db.sessions[x.session].xact.undo.push(.SequenceWas { at: s, sequence }); db.sequences[s].is_dropped = true }
+            .None => { if !if_exists { fail oops("42P01", "sequence \"${n.name}\" does not exist") }; notice(mut x, "00000", "sequence \"${n.name}\" does not exist, skipping") }
+        },
+        "type" => match find_enum(db, n.name) {
+            .Some(e) => {
+                let oid = db.enums[e].oid
+                for t in 0..db.tables.len() { if !db.tables[t].is_dropped && db.tables[t].dropped_by == 0 { for c in 0..db.tables[t].columns.len() { if db.tables[t].columns[c].ty | 1 == oid | 1 && !db.tables[t].columns[c].is_dropped {
+                    if !cascades { fail .Error(Oops { code: "2BP01", message: "cannot drop type ${n.name} because other objects depend on it", detail: "column ${db.tables[t].columns[c].name} of table ${db.tables[t].name} depends on type ${n.name}", hint: "Use DROP ... CASCADE to drop the dependent objects too." }) }
+                    keep_table(mut db, x, t)
+                    drop_column(mut db, t, c)
+                } } } }
+                let it = db.enums[e].clone()
+                db.sessions[x.session].xact.undo.push(.EnumWas { at: e, it })
+                db.enums[e].is_dropped = true
+                db.version += 1
+            }
+            .None => { if !if_exists { fail oops("42704", "type \"${n.name}\" does not exist") }; notice(mut x, "00000", "type \"${n.name}\" does not exist, skipping") }
+        },
+        "schema" => {
+            let .Some(at) = db.schemas.find_index({ s => s == n.name }) else { if !if_exists { fail oops("3F000", "schema \"${n.name}\" does not exist") }; notice(mut x, "00000", "schema \"${n.name}\" does not exist, skipping"); return }
+            let inside = [t for t in 0..db.tables.len() if db.tables[t].schema == n.name && !db.tables[t].is_dropped && db.tables[t].dropped_by == 0]
+            if !cascades && !inside.is_empty() { fail .Error(Oops { code: "2BP01", message: "cannot drop schema ${n.name} because other objects depend on it", detail: std.text.join(["table ${n.name}.${db.tables[t].name} depends on schema ${n.name}" for t in inside], "\n"), hint: "Use DROP ... CASCADE to drop the dependent objects too." }) }
+            cascade_notice(mut x, ["table ${n.name}.${db.tables[t].name}" for t in inside])
+            for t in inside { let _ = opened(mut db, mut x, db.tables[t].oid, ACCESS_EXCLUSIVE)?; drop_table(mut db, mut x, t) }
+            for e in 0..db.enums.len() { if db.enums[e].schema == n.name && !db.enums[e].is_dropped { let it = db.enums[e].clone(); db.sessions[x.session].xact.undo.push(.EnumWas { at: e, it }); db.enums[e].is_dropped = true } }
+            for s in 0..db.sequences.len() { if db.sequences[s].schema == n.name && !db.sequences[s].is_dropped { let sequence = db.sequences[s].clone(); db.sessions[x.session].xact.undo.push(.SequenceWas { at: s, sequence }); db.sequences[s].is_dropped = true } }
+            db.sessions[x.session].xact.undo.push(.SchemaDropped(n.name.clone()))
+            let _: Option<str> = try db.schemas.remove(at)
+        }
+        _ => fail oops("0A000", "DROP ${std.text.upper(kind)} is not supported here"),
+    }
+}
+priv fn drop_column(mut db: Db, i: u64, c: u64) {
+    db.tables[i].columns[c].is_dropped = true
+    db.tables[i].columns[c].is_required = false
+    db.tables[i].columns[c].is_generated = false
+    db.tables[i].columns[c].default = .None
+    db.tables[i].columns[c].name = "........pg.dropped.${c + 1}........"
+    db.tables[i].indexes.retain({ k => !k.columns.contains(c) })
+    db.tables[i].foreigns.retain({ f => !f.columns.contains(c) })
+    db.tables[i].checks.retain({ k => { let used: Vec<u64> = []; columns_in(k.it, mut used); !used.contains(c) } })
+}
+
+priv fn alter_one(mut db: Db, mut x: Run, i: u64, change: Alter) fails { Stop } {
+    match change {
+        .AddColumn { column, constraints, if_missing } => {
+            if if_missing { for c in db.tables[i].columns { if c.name == column.name && !c.is_dropped { notice(mut x, "42701", "column \"${column.name}\" of relation \"${db.tables[i].name}\" already exists, skipping"); return } } }
+            add_column(mut db, mut x, i, column)?
+            let at = db.tables[i].columns.len() - 1
+            let value = db.tables[i].columns[at].default.clone()
+            if value is .Some(e) {
+                if db.tables[i].columns[at].is_generated || !needs_of(e).is_plain { rewrite(mut db, mut x, i, at, e)? } else { db.tables[i].columns[at].missing = eval(mut db, mut x, e)? }
+            }
+            if db.tables[i].columns[at].is_required { must_have(mut db, x, i, at)? }
+            for c in constraints { add_constraint(mut db, mut x, i, c)? }
+        }
+        .DropColumn { name, if_exists } => {
+            let found: Option<u64> = .None
+            for c in 0..db.tables[i].columns.len() { if db.tables[i].columns[c].name == name && !db.tables[i].columns[c].is_dropped { found = .Some(c) } }
+            match found { .Some(c) => drop_column(mut db, i, c), .None => { if !if_exists { fail oops("42703", "column \"${name}\" of relation \"${db.tables[i].name}\" does not exist") }; notice(mut x, "00000", "column \"${name}\" of relation \"${db.tables[i].name}\" does not exist, skipping") } }
+        }
+        .AddConstraint(c) => add_constraint(mut db, mut x, i, c)?,
+        .DropConstraint { name, if_exists } => {
+            let before = db.tables[i].indexes.len() + db.tables[i].checks.len() + db.tables[i].foreigns.len()
+            db.tables[i].indexes.retain({ k => !(k.is_constraint && k.name == name) })
+            db.tables[i].checks.retain({ k => k.name != name })
+            db.tables[i].foreigns.retain({ k => k.name != name })
+            if db.tables[i].indexes.len() + db.tables[i].checks.len() + db.tables[i].foreigns.len() == before { if !if_exists { fail oops("42704", "constraint \"${name}\" of relation \"${db.tables[i].name}\" does not exist") }; notice(mut x, "00000", "constraint \"${name}\" of relation \"${db.tables[i].name}\" does not exist, skipping") }
+        }
+        .SetDefault { column, it, text } => { let c = column_of(db.tables[i], column)?; let e: Option<Ex> = match it { .Some(e) => .Some(column_value(db, e, db.tables[i].columns[c])?), .None => .None }; db.tables[i].columns[c].default = e; db.tables[i].columns[c].default_text = text.clone() }
+        .SetRequired { column, is_required } => { let c = column_of(db.tables[i], column)?; if is_required { must_have(mut db, x, i, c)? }; db.tables[i].columns[c].is_required = is_required }
+        .SetType { column, ty, using } => {
+            let c = column_of(db.tables[i], column)?
+            let (to, mod) = resolve_type(db, ty, 0)?
+            let from = db.tables[i].columns[c].ty
+            let next = db.tables[i].columns[c].clone()
+            next.ty = to
+            next.mod = mod
+            let e = match using { .Some(u) => row_value(db, db.tables[i], u, next, .Assign)?, .None => {
+                if from != to && !can_cast(from, to, .Assign) { fail .Error(Oops { code: "42804", message: "column \"${column}\" cannot be cast automatically to type ${type_text(db, to)}", hint: "You might need to specify \"USING ${quote_ident(column)}::${type_text(db, to)}\"." }) }
+                Ex.Cast { it: .Col { up: 0, at: c }, from, to, mod, is_explicit: false }
+            } }
+            rewrite(mut db, mut x, i, c, e)?
+            db.tables[i].columns[c].ty = to
+            db.tables[i].columns[c].mod = mod
+            let old = db.tables[i].columns[c].default.clone()
+            if old is .Some(d) { if from != to { db.tables[i].columns[c].default = .Some(.Cast { it: d, from, to, mod, is_explicit: true }) } }
+        }
+        .RenameColumn { from, to } => { let c = column_of(db.tables[i], from)?; for o in db.tables[i].columns { if o.name == to && !o.is_dropped { fail oops("42701", "column \"${to}\" of relation \"${db.tables[i].name}\" already exists") } }; db.tables[i].columns[c].name = to.clone() }
+        .Rename(to) => { if find_table(db, x.xid, db.tables[i].schema, to) is .Some(_) { fail oops("42P07", "relation \"${to}\" already exists") }; db.tables[i].name = to.clone() }
+        .RenameConstraint { from, to } => {
+            for k in 0..db.tables[i].indexes.len() { if db.tables[i].indexes[k].name == from { db.tables[i].indexes[k].name = to.clone() } }
+            for k in 0..db.tables[i].checks.len() { if db.tables[i].checks[k].name == from { db.tables[i].checks[k].name = to.clone() } }
+            for k in 0..db.tables[i].foreigns.len() { if db.tables[i].foreigns[k].name == from { db.tables[i].foreigns[k].name = to.clone() } }
+        }
+        .Nothing => {}
+    }
+}

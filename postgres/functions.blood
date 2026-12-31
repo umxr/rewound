@@ -1,0 +1,497 @@
+/// The functions that a query can call.
+namespace postgres
+
+/// Name, arguments and result. `?` marks an argument that can be missing, `...` one that can come more often, and `!` a function that
+/// also gets NULLs.
+pub const FUNCTIONS: [(str, str, str); 222] = [
+    ("length", "text", "int4"), ("length", "bytea", "int4"), ("char_length", "text", "int4"), ("character_length", "text", "int4"), ("octet_length", "text", "int4"), ("octet_length", "bytea", "int4"),
+    ("lower", "text", "text"), ("upper", "text", "text"), ("initcap", "text", "text"), ("btrim", "text,text?", "text"), ("ltrim", "text,text?", "text"), ("rtrim", "text,text?", "text"),
+    ("substring", "text,int4,int4?", "text"), ("substr", "text,int4,int4?", "text"), ("substring", "text,text", "text"), ("replace", "text,text,text", "text"), ("split_part", "text,text,int4", "text"), ("position", "text,text", "int4"), ("md5", "text", "text"), ("strpos", "text,text", "int4"),
+    ("left", "text,int4", "text"), ("right", "text,int4", "text"), ("lpad", "text,int4,text?", "text"), ("rpad", "text,int4,text?", "text"), ("repeat", "text,int4", "text"), ("reverse", "text", "text"),
+    ("concat", "any...", "!text"), ("concat_ws", "text,any...", "!text"), ("format", "text,any...", "!text"), ("starts_with", "text,text", "bool"), ("ascii", "text", "int4"), ("chr", "int4", "text"), ("translate", "text,text,text", "text"),
+    ("encode", "bytea,text", "text"), ("decode", "text,text", "bytea"), ("quote_ident", "text", "text"), ("quote_literal", "text", "text"), ("quote_nullable", "text", "!text"), ("text_concat", "text,text", "text"),
+    ("regexp_replace", "text,text,text,text?", "text"), ("regexp_match", "text,text,text?", "text[]"), ("regexp_like", "text,text,text?", "bool"),
+    ("string_to_array", "text,text,text?", "text[]"), ("array_to_string", "anyarray,text,text?", "text"), ("to_hex", "int8", "text"),
+    ("abs", "int4", "int4"), ("abs", "int8", "int8"), ("abs", "numeric", "numeric"), ("abs", "float8", "float8"), ("ceil", "numeric", "numeric"), ("ceil", "float8", "float8"), ("ceiling", "numeric", "numeric"), ("ceiling", "float8", "float8"),
+    ("floor", "numeric", "numeric"), ("floor", "float8", "float8"), ("round", "numeric,int4?", "numeric"), ("round", "float8", "float8"), ("trunc", "numeric,int4?", "numeric"), ("trunc", "float8", "float8"),
+    ("sqrt", "numeric", "numeric"), ("sqrt", "float8", "float8"), ("power", "float8,float8", "float8"), ("power", "numeric,numeric", "numeric"), ("pow", "float8,float8", "float8"), ("pow", "numeric,numeric", "numeric"), ("exp", "float8", "float8"), ("ln", "float8", "float8"), ("log", "float8", "float8"),
+    ("mod", "int4,int4", "int4"), ("mod", "int8,int8", "int8"), ("mod", "numeric,numeric", "numeric"), ("div", "numeric,numeric", "numeric"), ("sign", "numeric", "numeric"), ("sign", "float8", "float8"), ("pi", "", "float8"), ("random", "", "float8"), ("random", "int4,int4", "int4"), ("setseed", "float8", "void"),
+    ("now", "", "timestamptz"), ("transaction_timestamp", "", "timestamptz"), ("statement_timestamp", "", "timestamptz"), ("clock_timestamp", "", "timestamptz"), ("current_timestamp", "", "timestamptz"), ("localtimestamp", "", "timestamp"), ("current_date", "", "date"), ("current_time", "", "time"), ("localtime", "", "time"),
+    ("date_trunc", "text,timestamptz,text?", "timestamptz"), ("date_trunc", "text,timestamp", "timestamp"), ("date_trunc", "text,interval", "interval"),
+    ("extract", "text,timestamptz", "numeric"), ("extract", "text,timestamp", "numeric"), ("extract", "text,date", "numeric"), ("extract", "text,interval", "numeric"), ("extract", "text,time", "numeric"),
+    ("date_part", "text,timestamptz", "float8"), ("date_part", "text,timestamp", "float8"), ("date_part", "text,date", "float8"), ("date_part", "text,interval", "float8"),
+    ("age", "timestamptz,timestamptz?", "interval"), ("age", "timestamp,timestamp?", "interval"), ("timezone", "text,timestamptz", "timestamp"), ("timezone", "text,timestamp", "timestamptz"), ("to_timestamp", "float8", "timestamptz"), ("make_date", "int4,int4,int4", "date"),
+    ("to_char", "timestamptz,text", "text"), ("to_char", "timestamp,text", "text"), ("to_char", "numeric,text", "text"), ("isfinite", "timestamptz", "bool"),
+    ("to_json", "anyelement", "json"), ("to_jsonb", "anyelement", "jsonb"), ("row_to_json", "record", "json"), ("json_build_object", "any...", "!json"), ("jsonb_build_object", "any...", "!jsonb"), ("json_build_array", "any...", "!json"), ("jsonb_build_array", "any...", "!jsonb"),
+    ("jsonb_set", "jsonb,text[],jsonb,bool?", "jsonb"), ("jsonb_insert", "jsonb,text[],jsonb,bool?", "jsonb"), ("jsonb_typeof", "jsonb", "text"), ("json_typeof", "json", "text"), ("jsonb_array_length", "jsonb", "int4"), ("json_array_length", "json", "int4"), ("jsonb_strip_nulls", "jsonb", "jsonb"),
+    ("jsonb_extract_path", "jsonb,text...", "jsonb"), ("jsonb_extract_path_text", "jsonb,text...", "text"), ("json_extract_path", "json,text...", "json"), ("json_extract_path_text", "json,text...", "text"), ("jsonb_concat", "jsonb,jsonb", "jsonb"), ("jsonb_pretty", "jsonb", "text"),
+    ("array_length", "anyarray,int4", "int4"), ("cardinality", "anyarray", "int4"), ("array_upper", "anyarray,int4", "int4"), ("array_lower", "anyarray,int4", "int4"), ("array_position", "anyarray,anyelement", "!int4"), ("array_remove", "anyarray,anyelement", "!anyarray"), ("array_replace", "anyarray,anyelement,anyelement", "!anyarray"),
+    ("array_append", "anyarray,anyelement", "!anyarray"), ("array_prepend", "anyelement,anyarray", "!anyarray"), ("array_cat", "anyarray,anyarray", "!anyarray"), ("num_nulls", "any...", "!int4"), ("num_nonnulls", "any...", "!int4"),
+    ("version", "", "text"), ("current_database", "", "name"), ("current_catalog", "", "name"), ("current_schema", "", "name"), ("current_schemas", "bool", "text[]"), ("current_user", "", "name"), ("session_user", "", "name"), ("pg_backend_pid", "", "int4"), ("inet_server_port", "", "int4"),
+    ("txid_current", "", "int8"), ("pg_current_xact_id", "", "int8"), ("pg_is_in_recovery", "", "bool"), ("pg_postmaster_start_time", "", "timestamptz"),
+    ("nextval", "regclass", "int8"), ("setval", "regclass,int8,bool?", "int8"), ("currval", "regclass", "int8"), ("lastval", "", "int8"), ("pg_get_serial_sequence", "text,text", "text"),
+    ("gen_random_uuid", "", "uuid"), ("uuid_generate_v4", "", "uuid"), ("uuidv4", "", "uuid"), ("uuidv7", "", "uuid"), ("pg_sleep", "float8", "void"), ("pg_notify", "text,text", "void"),
+    ("pg_advisory_lock", "int8", "void"), ("pg_advisory_lock", "int4,int4", "void"), ("pg_advisory_xact_lock", "int8", "void"), ("pg_advisory_xact_lock", "int4,int4", "void"), ("pg_try_advisory_lock", "int8", "bool"), ("pg_try_advisory_lock", "int4,int4", "bool"),
+    ("pg_try_advisory_xact_lock", "int8", "bool"), ("pg_try_advisory_xact_lock", "int4,int4", "bool"), ("pg_advisory_unlock", "int8", "bool"), ("pg_advisory_unlock", "int4,int4", "bool"), ("pg_advisory_unlock_all", "", "void"),
+    ("pg_advisory_lock_shared", "int8", "void"), ("pg_advisory_xact_lock_shared", "int8", "void"), ("pg_try_advisory_lock_shared", "int8", "bool"), ("pg_try_advisory_xact_lock_shared", "int8", "bool"), ("pg_advisory_unlock_shared", "int8", "bool"),
+    ("current_setting", "text,bool?", "text"), ("set_config", "text,text,bool", "text"), ("pg_typeof", "any", "!regtype"), ("to_regclass", "text", "regclass"), ("format_type", "oid,int4", "!text"), ("hashtext", "text", "int4"), ("hashtextextended", "text,int8", "int8"),
+    ("pg_get_expr", "text,oid,bool?", "text"), ("pg_get_constraintdef", "oid,bool?", "text"), ("pg_get_indexdef", "oid,int4?,bool?", "text"), ("obj_description", "oid,name?", "text"), ("col_description", "oid,int4", "text"), ("pg_table_is_visible", "oid", "bool"), ("pg_type_is_visible", "oid", "bool"), ("pg_get_userbyid", "oid", "name"),
+    ("pg_encoding_to_char", "int4", "name"), ("has_table_privilege", "text,text", "bool"), ("has_schema_privilege", "text,text", "bool"), ("pg_total_relation_size", "regclass", "int8"), ("pg_relation_size", "regclass", "int8"), ("pg_blocking_pids", "int4", "int4[]"),
+    ("generate_series", "int4,int4,int4?", "setof int4"), ("generate_series", "int8,int8,int8?", "setof int8"), ("generate_series", "numeric,numeric,numeric?", "setof numeric"), ("generate_series", "timestamp,timestamp,interval", "setof timestamp"), ("generate_series", "timestamptz,timestamptz,interval", "setof timestamptz"), ("generate_subscripts", "anyarray,int4", "setof int4"),
+    ("unnest", "anyarray", "setof anyelement"), ("jsonb_array_elements", "jsonb", "setof jsonb"), ("json_array_elements", "json", "setof json"), ("jsonb_array_elements_text", "jsonb", "setof text"), ("json_array_elements_text", "json", "setof text"), ("jsonb_object_keys", "jsonb", "setof text"), ("json_object_keys", "json", "setof text"),
+    ("jsonb_each", "jsonb", "setof jsonb"), ("json_each", "json", "setof json"), ("jsonb_each_text", "jsonb", "setof text"), ("json_each_text", "json", "setof text"), ("string_to_table", "text,text", "setof text"), ("regexp_split_to_table", "text,text", "setof text"), ("regexp_split_to_array", "text,text", "text[]"),
+]
+
+priv fn text_of(d: Datum) -> str { match d { .Text(s) => s.clone(), _ => d.to_text(TEXT) } }
+priv fn int_of(d: Datum) -> i64 { match d { .Int(n) => n, .Num(n) => n.to_i64() ?? 0, .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
+priv fn float_of(d: Datum) -> f64 { match d { .Float(f) => f, .Int(n) => n.to_f64(), .Num(n) => n.to_f64(), _ => 0.0 } }
+priv fn list_of_datum(d: Datum) -> Vec<Datum> { match d { .List(items) => items.clone(), _ => [] } }
+priv fn js_of(d: Datum) -> Js { match d { .Json(j) => j.clone(), .Text(s) => Js.parse(s) ?? .Null, _ => .Null } }
+priv fn texts_of(d: Datum) -> Vec<str> { [text_of(i) for i in list_of_datum(d)] }
+priv fn texts(items: Vec<str>) -> Datum { .List([Datum.Text(i.clone()) for i in items]) }
+/// A part of a `json` stays a text, and one of a `jsonb` is a value.
+priv fn json_datum(j: Option<Js>, ty: u32) -> Datum { match j { .Some(v) => if ty == JSON { .Text(v.to_text()) } else { .Json(v.clone()) }, .None => .Null } }
+/// The text of a JSON value: a string without its quotes, and NULL for `null`.
+priv fn js_text(j: Option<Js>) -> Datum { match j { .Some(.Text(s)) => .Text(s.clone()), .Some(.Null) => .Null, .Some(v) => .Text(v.to_text()), .None => .Null } }
+
+fn to_js(db: Db, d: Datum, ty: u32) -> Js {
+    match d {
+        .Null => .Null, .Bool(b) => .Bool(b), .Num(n) => .Num(n.clone()), .Json(j) => j.clone(),
+        .Int(n) => if is_whole(ty) && ty != REGCLASS && ty != REGTYPE { .Num(Num.from_i64(n)) } else if ty == TIMESTAMPTZ || ty == TIMESTAMP { .Text(stamp_text(n, ty == TIMESTAMPTZ, "T")) } else { .Text(show_value(db, d, ty)) },
+        .Float(f) => match Num.parse(float_text(f, ty == FLOAT4)) { .Some(n) => if n.is_nan { .Text("NaN") } else { .Num(n) }, .None => .Text(float_text(f, false)) },
+        .Text(s) => if ty == JSON { Js.parse(s) ?? .Null } else { .Text(s.clone()) },
+        .List(items) => .List([to_js(db, i, if i is .List(_) { ty } else { item_type(ty) }) for i in items]),
+        .Row { types, names, values } => object_of([Member { key: names[i].clone(), value: to_js(db, values[i], types[i]) } for i in 0..values.len()]),
+        _ => .Text(show_value(db, d, ty)),
+    }
+}
+/// As `json` prints it, which has no spaces and keeps the order of the members.
+fn to_json_text(db: Db, d: Datum, ty: u32) -> str {
+    match d {
+        .Text(s) => if ty == JSON { s.clone() } else { json_text(s) },
+        .List(items) => "[${std.text.join([to_json_text(db, i, if i is .List(_) { ty } else { item_type(ty) }) for i in items], ",")}]",
+        .Row { types, names, values } => "{${std.text.join(["${json_text(names[i])}:${to_json_text(db, values[i], types[i])}" for i in 0..values.len()], ",")}}",
+        _ => to_js(db, d, ty).to_text(),
+    }
+}
+
+/// `%` is any text and `_` any character.
+priv fn is_like(s: str, p: str, escape: str) -> bool {
+    let text: [u8] = s
+    let pattern: [u8] = p
+    let mark: u8 = if escape.len() > 0 { escape.byte(0) } else { 0 }
+    let (i, n): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    while i < text.len {
+        let c: u8 = if n < pattern.len { pattern[n] } else { 0 }
+        if n < pattern.len && c == '%' && c != mark { star = .Some((n + 1, i)); n += 1; continue }
+        if n < pattern.len && c == '_' && c != mark { i += 1; while i < text.len && text[i] & 0xc0 == 0x80 { i += 1 }; n += 1; continue }
+        let at = if n < pattern.len && c == mark && mark != 0 && n + 1 < pattern.len { n + 1 } else { n }
+        if at < pattern.len && pattern[at] == text[i] { i += 1; n = at + 1; continue }
+        // Back to the last `%`, which takes one more.
+        let .Some(last) = star else { return false }
+        star = .Some((last.0, last.1 + 1))
+        n = last.0
+        i = last.1 + 1
+    }
+    while n < pattern.len && pattern[n] == '%' { n += 1 }
+    n == pattern.len
+}
+
+/// A pattern of PostgreSQL for the engine of JavaScript patterns, which are the same for what programs use.
+priv fn matcher(pattern: str, flags: str) -> regex.Matcher fails { Stop } {
+    let text = pattern.replace("[[:alpha:]]", "[a-zA-Z]").replace("[[:digit:]]", "[0-9]").replace("[[:space:]]", "\\s").replace("[[:alnum:]]", "[a-zA-Z0-9]").replace("[:alpha:]", "a-zA-Z").replace("[:digit:]", "0-9").replace("[:space:]", "\\s").replace("[:alnum:]", "a-zA-Z0-9").replace("\\m", "\\b").replace("\\M", "\\b").replace("\\y", "\\b")
+    let made: Option<regex.Matcher> = try regex.Matcher.compile(if flags.contains("i") { "(?i)${text}" } else { text }, regex.CompileOptions {})
+    made ?? fail oops("2201B", "invalid regular expression: ${pattern}")
+}
+
+priv fn trim_set(s: str, set: str, front: bool, back: bool) -> str {
+    let (from, to): (u64, u64) = (0, s.len())
+    while front && from < to && set.contains(s[from..from + 1 + rest_of(s, from)]) { from += 1 + rest_of(s, from) }
+    while back && to > from { let at = to - 1; while at > from && s.byte(at) & 0xc0 == 0x80 { at -= 1 }; if !set.contains(s[at..to]) { break }; to = at }
+    s[from..to].clone()
+}
+priv fn rest_of(s: str, at: u64) -> u64 { let n: u64 = 0; while at + 1 + n < s.len() && s.byte(at + 1 + n) & 0xc0 == 0x80 { n += 1 }; n }
+
+fn call_function(db: Db, x: Run, name: str, a: Vec<Datum>, types: Vec<u32>, ty: u32) -> Datum fails { Stop } {
+    match name {
+        "length" | "char_length" | "character_length" => match a[0] { .Bytes(b) => .Int(b.len().to_i64()), _ => .Int(count_chars(text_of(a[0])).to_i64()) },
+        "octet_length" => match a[0] { .Bytes(b) => .Int(b.len().to_i64()), _ => .Int(text_of(a[0]).len().to_i64()) },
+        "lower" => .Text(std.text.lower(text_of(a[0]))), "upper" => .Text(std.text.upper(text_of(a[0]))),
+        "initcap" => { let s = std.text.lower(text_of(a[0])); let out = ""; let is_new = true; for i in 0..s.len() { let b = s.byte(i); if b < 128 { out.push(if is_new { std.text.upper(s[i..i + 1]) } else { s[i..i + 1].clone() }); is_new = !std.text.is_ascii_alnum(b) } else if b >= 0xc0 { out.push(s[i..i + 1 + rest_of(s, i)]); is_new = false } }; .Text(out) }
+        "btrim" | "ltrim" | "rtrim" => .Text(trim_set(text_of(a[0]), if a.len() > 1 { text_of(a[1]) } else { " " }, name != "rtrim", name != "ltrim")),
+        "substring" | "substr" => {
+            let s = text_of(a[0])
+            if types.len() == 2 && is_text(types[1]) { let m = matcher(text_of(a[1]), "")?; return match regex.find(m, s) { .Some(m) => .Text(s[m.lo..m.hi].clone()), .None => .Null } }
+            let from = int_of(a[1])
+            let end: i64 = if a.len() > 2 { if int_of(a[2]) < 0 { fail oops("22011", "negative substring length not allowed") }; from + int_of(a[2]) } else { std.i64.MAX }
+            from = std.num.max(from, 1)
+            if end <= from { return .Text("") }
+            let rest = skip_chars(s, (from - 1).to_u64())
+            .Text(if a.len() > 2 { first_chars(rest, (end - from).to_u64()) } else { rest })
+        }
+        "replace" => { let what = text_of(a[1]); .Text(if what == "" { text_of(a[0]) } else { text_of(a[0]).replace(what, text_of(a[2])) }) }
+        "split_part" => { let parts = text_of(a[0]).split(text_of(a[1])); let n = int_of(a[2]); let at = if n < 0 { parts.len().to_i64() + n } else { n - 1 }; if n == 0 { fail oops("22023", "field position must not be zero") }; .Text(if at >= 0 && at < parts.len().to_i64() { parts[at.to_u64()].clone() } else { "" }) }
+        "md5" => .Text(md5(std.bytes.of_str(text_of(a[0])))),
+        "strpos" | "position" => { let s = text_of(a[0]); .Int(match (try s.find(text_of(a[1]))) { .Ok(i) => count_chars(s[0..i]).to_i64() + 1, .Err(_) => 0 }) }
+        "left" => { let s = text_of(a[0]); let n = int_of(a[1]); .Text(first_chars(s, if n < 0 { std.num.max(count_chars(s).to_i64() + n, 0).to_u64() } else { n.to_u64() })) }
+        "right" => { let s = text_of(a[0]); let n = int_of(a[1]); let size = count_chars(s).to_i64(); .Text(skip_chars(s, if n < 0 { (-n).to_u64() } else { std.num.max(size - n, 0).to_u64() })) }
+        "lpad" | "rpad" => {
+            let s = text_of(a[0])
+            let fill = if a.len() > 2 { text_of(a[2]) } else { " " }
+            let (want, have) = (std.num.max(int_of(a[1]), 0).to_u64(), count_chars(s))
+            if want <= have || fill == "" { return .Text(first_chars(s, want)) }
+            let more = first_chars(fill.repeat((want - have) / count_chars(fill) + 1), want - have)
+            .Text(if name == "lpad" { "${more}${s}" } else { "${s}${more}" })
+        }
+        "repeat" => .Text(text_of(a[0]).repeat(std.num.max(int_of(a[1]), 0).to_u64())),
+        "reverse" => { let s = text_of(a[0]); let out = ""; let to = s.len(); while to > 0 { let at = to - 1; while at > 0 && s.byte(at) & 0xc0 == 0x80 { at -= 1 }; out.push(s[at..to]); to = at }; .Text(out) }
+        "text_concat" => .Text("${text_of(a[0])}${text_of(a[1])}"), "bytea_concat" => { let (.Bytes(p), .Bytes(q)) = (a[0].clone(), a[1].clone()) else { return .Null }; for b in q { p.push(b) }; .Bytes(p) }
+        "concat" => { let out = ""; for i in 0..a.len() { if !a[i].is_null() { out.push(show_value(db, a[i], types[i])) } }; .Text(out) }
+        "concat_ws" => { if a[0].is_null() { return .Null }; let parts: Vec<str> = []; for i in 1..a.len() { if !a[i].is_null() { parts.push(show_value(db, a[i], types[i])) } }; .Text(std.text.join(parts, text_of(a[0]))) }
+        "format" => {
+            if a[0].is_null() { return .Null }
+            let f = text_of(a[0])
+            let out = ""
+            let (i, n): (u64, u64) = (0, 1)
+            while i < f.len() {
+                if f.byte(i) != '%' || i + 1 >= f.len() { let from = i; i += 1; while i < f.len() && f.byte(i) != '%' { i += 1 }; out.push(f[from..i]); continue }
+                let k = f.byte(i + 1)
+                i += 2
+                if k == '%' { out.push("%"); continue }
+                if n >= a.len() { fail oops("22023", "too few arguments for format()") }
+                let v = show_value(db, a[n], types[n])
+                if k == 'I' { out.push(quote_ident(v)) } else if k == 'L' { out.push(if a[n].is_null() { "NULL" } else { quote_literal(v) }) } else if k == 's' { out.push(v) } else { fail oops("22023", "unrecognized format() type specifier") }
+                n += 1
+            }
+            .Text(out)
+        }
+        "starts_with" => .Bool(text_of(a[0]).starts_with(text_of(a[1]))),
+        "ascii" => { let s = text_of(a[0]); let n: i64 = 0; for c in s.chars() { n = c.to_i64(); break }; .Int(n) }
+        "chr" => { let out = ""; out.push_scalar(int_of(a[0]).to_u32()); .Text(out) }
+        "translate" => {
+            let (s, from, to) = (text_of(a[0]), text_of(a[1]), text_of(a[2]))
+            let out = ""
+            let i: u64 = 0
+            while i < s.len() { let end = i + 1 + rest_of(s, i); match (try from.find(s[i..end])) { .Ok(at) => { let n = count_chars(from[0..at]); out.push(first_chars(skip_chars(to, n), 1)) }, .Err(_) => out.push(s[i..end]) }; i = end }
+            .Text(out)
+        }
+        "encode" => { let .Bytes(b) = a[0] else { return .Null }; match text_of(a[1]) { "hex" => .Text(std.enc.hex_str(b)), "base64" => .Text(std.enc.base64_str(b, .Standard)), _ => .Text(std.text.from_utf8_lossy(b)) } }
+        "decode" => {
+            let made: Option<Vec<u8>> = match text_of(a[1]) { "hex" => try std.enc.hex_decode_vec(text_of(a[0])), "base64" => try std.enc.base64_decode_vec(text_of(a[0]).replace("\n", ""), .Standard), _ => .Some(std.bytes.of_str(text_of(a[0]))) }
+            .Bytes(made ?? fail oops("22023", "invalid data for decode"))
+        }
+        "quote_ident" => .Text(quote_ident(text_of(a[0]))), "quote_literal" => .Text(quote_literal(text_of(a[0]))), "quote_nullable" => .Text(if a[0].is_null() { "NULL" } else { quote_literal(text_of(a[0])) }),
+        "like" => .Bool(is_like(text_of(a[0]), text_of(a[1]), if a.len() > 2 { text_of(a[2]) } else { "\\" })), "ilike" => .Bool(is_like(std.text.lower(text_of(a[0])), std.text.lower(text_of(a[1])), if a.len() > 2 { text_of(a[2]) } else { "\\" })),
+        "regex" | "iregex" | "regexp_like" => { let flags = if name == "iregex" { "i" } else if a.len() > 2 { text_of(a[2]) } else { "" }; let m = matcher(text_of(a[1]), flags)?; .Bool(regex.find(m, text_of(a[0])) is .Some(_)) }
+        "regexp_replace" => {
+            let s = text_of(a[0])
+            let flags = if a.len() > 3 { text_of(a[3]) } else { "" }
+            let m = matcher(text_of(a[1]), flags)?
+            let with = text_of(a[2])
+            let out = ""
+            let at: u64 = 0
+            while at <= s.len() {
+                let .Some(groups) = m.captures_at(s, at) else { break }
+                let .Some(all) = groups.get(0) else { break }
+                out.push(s[at..all.lo])
+                let i: u64 = 0
+                while i < with.len() {
+                    if with.byte(i) == '\\' && i + 1 < with.len() {
+                        let k = with.byte(i + 1)
+                        i += 2
+                        let n: u64 = if k == '&' { 0 } else if std.text.is_ascii_digit(k) { (k - '0').to_u64() } else { 100 }
+                        if n < groups.len() { if groups.get(n) is .Some(g) { out.push(s[g.lo..g.hi]) } } else if n == 100 { out.push(with[i - 1..i]) }
+                    } else { let from = i; i += 1; while i < with.len() && with.byte(i) != '\\' { i += 1 }; out.push(with[from..i]) }
+                }
+                if all.hi == all.lo { let next = std.num.min(all.hi + 1 + rest_of(s, all.hi), s.len()); if all.hi >= s.len() { at = s.len(); break }; out.push(s[all.hi..next]); at = next } else { at = all.hi }
+                if !flags.contains("g") { break }
+            }
+            if at < s.len() { out.push(s[at..s.len()]) }
+            .Text(out)
+        }
+        "regexp_match" => {
+            let s = text_of(a[0])
+            let .Some(groups) = (matcher(text_of(a[1]), if a.len() > 2 { text_of(a[2]) } else { "" })?).captures_at(s, 0) else { return .Null }
+            let out: Vec<Datum> = []
+            for i in (if groups.len() > 1 { 1u64 } else { 0u64 })..groups.len() { out.push(match groups.get(i) { .Some(g) => .Text(s[g.lo..g.hi].clone()), .None => .Null }) }
+            .List(out)
+        }
+        "regexp_split_to_array" => texts(regex_split(text_of(a[0]), text_of(a[1]))?),
+        "string_to_array" => { let s = text_of(a[0]); if s == "" { return .List([]) }; let none = if a.len() > 2 { text_of(a[2]) } else { "\0" }; .List([if p == none { Datum.Null } else { Datum.Text(p.clone()) } for p in s.split(text_of(a[1]))]) }
+        "array_to_string" => { let of = item_type(types[0]); let parts: Vec<str> = []; for i in flat(list_of_datum(a[0])) { if !i.is_null() { parts.push(show_value(db, i, of)) } else if a.len() > 2 { parts.push(text_of(a[2])) } }; .Text(std.text.join(parts, text_of(a[1]))) }
+        "to_hex" => { let b = std.bytes.Bytes.new(); b.push_u64_be(int_of(a[0]).to_u64()); let s = std.enc.hex_str(b); while s.len() > 1 && s.starts_with("0") { s = s[1..s.len()].clone() }; .Text(s) }
+        "abs" => match a[0] { .Int(n) => .Int(n.abs()), .Num(n) => .Num(if n.neg { n.neg() } else { n.clone() }), .Float(f) => .Float(std.f64.abs(f)), _ => .Null },
+        "ceil" | "ceiling" => match a[0] { .Num(n) => .Num(n.ceil()), _ => .Float(std.f64.ceil(float_of(a[0]))) }, "floor" => match a[0] { .Num(n) => .Num(n.floor()), _ => .Float(std.f64.floor(float_of(a[0]))) },
+        "round" => match a[0] { .Num(n) => .Num(n.round(if a.len() > 1 { int_of(a[1]) } else { 0 })), _ => .Float(std.f64.round_ties_even(float_of(a[0]))) },
+        "trunc" => match a[0] { .Num(n) => .Num(n.trunc(if a.len() > 1 { int_of(a[1]) } else { 0 })), _ => .Float(std.f64.trunc(float_of(a[0]))) },
+        "sqrt" => match a[0] { .Num(n) => if n.neg { fail oops("2201F", "cannot take square root of a negative number") } else { .Num(n.sqrt()) }, _ => if float_of(a[0]) < 0.0 { fail oops("2201F", "cannot take square root of a negative number") } else { .Float(std.f64.sqrt(float_of(a[0]))) } },
+        "power" | "pow" => {
+            if a[0] is .Num(base) { if a[1] is .Num(by) {
+                // Whole powers are exact, and others have 16 digits.
+                let n = by.to_i64() ?? 0
+                if by.compare(Num.from_i64(n)) is .Equal && n >= 0 && n < 10_000 { let out = Num.from_i64(1); for _ in 0..n { out = out.mul(base) }; return .Num(out.round(std.num.max(16, base.scale.to_i64()))) }
+                return .Num((Num.parse(float_text(std.f64.pow(base.to_f64(), by.to_f64()), false)) ?? Num.nan()).round(16))
+            } }
+            .Float(std.f64.pow(float_of(a[0]), float_of(a[1])))
+        }
+        "exp" => .Float(std.f64.exp(float_of(a[0]))), "ln" => .Float(std.f64.ln(float_of(a[0]))), "log" => .Float(std.f64.log10(float_of(a[0]))), "pi" => .Float(std.f64.PI),
+        "mod" => math('%', ty, a[0], a[1])?, "div" => { let .Num(n) = math('/', NUMERIC, a[0], a[1])? else { return .Null }; .Num(n.trunc(0)) }
+        "sign" => match a[0] { .Num(n) => .Num(Num.from_i64(if n.is_zero() { 0 } else if n.neg { -1 } else { 1 })), _ => .Float(std.f64.signum(float_of(a[0]))) },
+        "bits&" => .Int(int_of(a[0]) & int_of(a[1])), "bits|" => .Int(int_of(a[0]) | int_of(a[1])), "bits#" => .Int(int_of(a[0]) ^ int_of(a[1])), "bits~" => .Int(-1 - int_of(a[0])),
+        "bits<<" => { let n = int_of(a[0]).to_u64().wrapping_mul(1u64 << (int_of(a[1]).to_u64() & 63)); .Int(match ty { INT4 => n.to_i32().to_i64(), INT2 => n.to_i16().to_i64(), _ => n.to_i64() }) }
+        "bits>>" => .Int(int_of(a[0]) >> (int_of(a[1]) & 63)),
+        "setseed" => .Text(""),
+
+        "now" | "transaction_timestamp" | "current_timestamp" | "localtimestamp" => .Int(db.sessions[x.session].xact.began_us), "statement_timestamp" => .Int(x.began_us),
+        "current_date" => .Int(std.i64.div_floor(db.sessions[x.session].xact.began_us, DAY_US)), "current_time" | "localtime" => .Int(std.i64.rem_floor(db.sessions[x.session].xact.began_us, DAY_US)),
+        "date_trunc" => {
+            if a[1] is .Span(s) { let unit = std.text.lower(text_of(a[0])); return .Span(match unit { "year" => Span { months: s.months / 12 * 12, days: 0, us: 0 }, "month" => Span { months: s.months, days: 0, us: 0 }, "day" => Span { us: 0, ..s }, "hour" => Span { us: s.us / 3_600_000_000 * 3_600_000_000, ..s }, "minute" => Span { us: s.us / 60_000_000 * 60_000_000, ..s }, _ => Span { us: s.us / 1_000_000 * 1_000_000, ..s } }) }
+            .Int(trunc_stamp(text_of(a[0]), int_of(a[1])) ?? fail oops("22023", "unit \"${text_of(a[0])}\" not recognized for type ${builtin_name(types[1])}"))
+        }
+        "extract" | "date_part" => {
+            let unit = text_of(a[0])
+            let n = (match a[1] { .Span(s) => span_part(unit, s), _ => part_of(unit, if types[1] == DATE { int_of(a[1]) * DAY_US } else { int_of(a[1]) }) }) ?? fail oops("22023", "unit \"${unit}\" not recognized for type ${builtin_name(types[1])}")
+            if name == "extract" { .Num(n) } else { .Float(n.to_f64()) }
+        }
+        "age" => .Span(if a.len() > 1 { age_of(int_of(a[0]), int_of(a[1])) } else { age_of(std.i64.div_floor(db.sessions[x.session].xact.began_us, DAY_US) * DAY_US, int_of(a[0])) }),
+        "timezone" => { let zone = std.text.lower(text_of(a[0])); if !" utc gmt z etc/utc zulu ".contains(" ${zone} ") { fail oops("0A000", "this world has only the time zone UTC, and not \"${text_of(a[0])}\"") }; a[1].clone() }
+        "to_timestamp" => .Int(std.f64.round(float_of(a[0]) * 1_000_000.0).to_i64()), "make_date" => .Int(days_of(int_of(a[0]), int_of(a[1]), int_of(a[2]))), "isfinite" => .Bool(int_of(a[0]) != FOREVER && int_of(a[0]) != NEVER),
+        "make_interval" => .Span(Span { months: int_of(a[0]) * 12 + int_of(a[1]), days: int_of(a[2]) * 7 + int_of(a[3]), us: int_of(a[4]) * 3_600_000_000 + int_of(a[5]) * 60_000_000 + std.f64.round(float_of(a[6]) * 1_000_000.0).to_i64() }),
+        "to_char" => if a[0] is .Num(n) { .Text(number_format(n, text_of(a[1]))) } else { .Text(stamp_format(int_of(a[0]), text_of(a[1]))) },
+        "add_interval" => { let .Span(s) = a[1] else { return .Null }; .Int(add_span(int_of(a[0]), s)) }, "sub_interval" => { let .Span(s) = a[1] else { return .Null }; .Int(add_span(int_of(a[0]), s.neg())) }
+        "add_time" => .Int(int_of(a[0]) * DAY_US + int_of(a[1])),
+        "sub_moments" => { let us = int_of(a[0]) - int_of(a[1]); .Span(if types[0] == TIME { Span { months: 0, days: 0, us } } else { Span { months: 0, days: us / DAY_US, us: us % DAY_US } }) }
+        "add_intervals" | "sub_intervals" => { let .Span(s) = a[0] else { return .Null }; let .Span(t) = a[1] else { return .Null }; .Span(s.add(if name == "add_intervals" { t } else { t.neg() })) }
+        "interval_mul" | "interval_div" => { let .Span(s) = a[0] else { return .Null }; let by = float_of(a[1]); if name == "interval_div" { if by == 0.0 { fail oops("22012", "division by zero") }; by = 1.0 / by }; .Span(s.times(by)) }
+        "neg_interval" => { let .Span(s) = a[0] else { return .Null }; .Span(s.neg()) }
+        "time_add" | "time_sub" => { let .Span(s) = a[1] else { return .Null }; .Int(std.i64.rem_floor(if name == "time_add" { int_of(a[0]) + s.us } else { int_of(a[0]) - s.us }, DAY_US)) }
+
+        "to_json" | "row_to_json" => .Text(to_json_text(db, a[0], types[0])), "to_jsonb" => .Json(to_js(db, a[0], types[0])),
+        "json_build_object" | "jsonb_build_object" => {
+            if a.len() % 2 != 0 { fail oops("22023", "argument list must have even number of elements") }
+            for i in 0..a.len() { if i % 2 == 0 && a[i].is_null() { fail oops("22023", "argument ${i + 1}: key must not be null") } }
+            if name == "json_build_object" { return .Text("{${std.text.join(["${json_text(show_value(db, a[i * 2], types[i * 2]))} : ${to_json_text(db, a[i * 2 + 1], types[i * 2 + 1])}" for i in 0..a.len() / 2], ", ")}}") }
+            .Json(object_of([Member { key: show_value(db, a[i * 2], types[i * 2]), value: to_js(db, a[i * 2 + 1], types[i * 2 + 1]) } for i in 0..a.len() / 2]))
+        }
+        "json_build_array" => .Text("[${std.text.join([to_json_text(db, a[i], types[i]) for i in 0..a.len()], ", ")}]"), "jsonb_build_array" => .Json(.List([to_js(db, a[i], types[i]) for i in 0..a.len()])),
+        "json_get" | "json_get_text" => { let j = js_of(a[0]); let found = if a[1] is .Int(n) { j.item(n) } else { j.member(text_of(a[1])) }; if name == "json_get" { json_datum(found, types[0]) } else { js_text(found) } }
+        "json_path" | "json_path_text" | "jsonb_extract_path" | "jsonb_extract_path_text" | "json_extract_path" | "json_extract_path_text" => {
+            let at: Option<Js> = .Some(js_of(a[0]))
+            let path: Vec<str> = if name.starts_with("json_path") { texts_of(a[1]) } else { [text_of(a[i]) for i in 1..a.len()] }
+            for k in path { at = match at { .Some(j) => j.step(k), .None => .None } }
+            if name.ends_with("_text") { js_text(at) } else { json_datum(at, types[0]) }
+        }
+        "jsonb_concat" => .Json(js_of(a[0]).concat(js_of(a[1]))), "jsonb_contains" => .Bool(js_of(a[0]).contains(js_of(a[1]))),
+        "jsonb_exists" => .Bool(has_key(js_of(a[0]), text_of(a[1]))), "jsonb_exists_any" => { for k in texts_of(a[1]) { if has_key(js_of(a[0]), k) { return .Bool(true) } }; .Bool(false) }, "jsonb_exists_all" => { for k in texts_of(a[1]) { if !has_key(js_of(a[0]), k) { return .Bool(false) } }; .Bool(true) }
+        "jsonb_delete" => {
+            let j = js_of(a[0])
+            if a[1] is .Int(n) { return .Json(j.with(["${n}"], .None, false)) }
+            let gone: Vec<str> = if a[1] is .List(_) { texts_of(a[1]) } else { [text_of(a[1])] }
+            for k in gone { j = match j { .Object(_) => j.with([k.clone()], .None, false), .List(items) => .List([i.clone() for i in items if !(i is .Text(s) && s == k)]), _ => fail oops("22023", "cannot delete from scalar") } }
+            .Json(j)
+        }
+        "jsonb_delete_path" => .Json(js_of(a[0]).with(texts_of(a[1]), .None, false)),
+        "jsonb_set" => .Json(js_of(a[0]).with(texts_of(a[1]), .Some(js_of(a[2])), a.len() < 4 || a[3] is .Bool(true))), "jsonb_insert" => .Json(js_of(a[0]).with(texts_of(a[1]), .Some(js_of(a[2])), true)),
+        "jsonb_typeof" | "json_typeof" => .Text(js_of(a[0]).kind()),
+        "jsonb_array_length" | "json_array_length" => { let .List(items) = js_of(a[0]) else { fail oops("22023", "cannot get array length of a non-array") }; .Int(items.len().to_i64()) }
+        "jsonb_strip_nulls" => .Json(without_nulls(js_of(a[0]))), "jsonb_pretty" => { let out = ""; pretty(js_of(a[0]), 0, mut out); .Text(out) }
+
+        "array_item" => { let items = list_of_datum(a[0]); let n = int_of(a[1]); if n >= 1 && n <= items.len().to_i64() { items[(n - 1).to_u64()].clone() } else { .Null } }
+        "array_slice" => { let items = list_of_datum(a[0]); let from = std.num.max(int_of(a[1]), 1); let to = std.num.min(int_of(a[2]), items.len().to_i64()); .List([items[(i - 1).to_u64()].clone() for i in from..std.num.max(to + 1, from)]) }
+        "array_length" | "array_upper" | "array_lower" => { let items = list_of_datum(a[0]); let depth = int_of(a[1]); while depth > 1 && items.len() > 0 { let inner = list_of_datum(items[0]); items = inner; depth -= 1 }; if items.is_empty() || depth < 1 { .Null } else { .Int(if name == "array_lower" { 1 } else { items.len().to_i64() }) } }
+        "cardinality" => .Int(flat(list_of_datum(a[0])).len().to_i64()),
+        "array_position" => { if a[0].is_null() { return .Null }; let items = list_of_datum(a[0]); for i in 0..items.len() { if items[i].is_null() == a[1].is_null() && items[i].same(a[1]) { return .Int(i.to_i64() + 1) } }; .Null }
+        "array_remove" => { if a[0].is_null() { return .Null }; .List([i.clone() for i in list_of_datum(a[0]) if i.is_null() != a[1].is_null() || !i.same(a[1])]) }
+        "array_replace" => { if a[0].is_null() { return .Null }; .List([if i.is_null() == a[1].is_null() && i.same(a[1]) { a[2].clone() } else { i.clone() } for i in list_of_datum(a[0])]) }
+        "array_append" => { let items = list_of_datum(a[0]); items.push(a[1].clone()); .List(items) }, "array_prepend" => { let items: Vec<Datum> = [a[0].clone()]; for i in list_of_datum(a[1]) { items.push(i.clone()) }; .List(items) }
+        "array_cat" => { if a[0].is_null() { return a[1].clone() }; if a[1].is_null() { return a[0].clone() }; let items = list_of_datum(a[0]); for i in list_of_datum(a[1]) { items.push(i.clone()) }; .List(items) }
+        "array_contains" => { let have = flat(list_of_datum(a[0])); for w in flat(list_of_datum(a[1])) { if w.is_null() || have.find_index({ h => !h.is_null() && h.same(w) }) is .None { return .Bool(false) } }; .Bool(true) }
+        "array_overlap" => { let have = flat(list_of_datum(a[0])); for w in flat(list_of_datum(a[1])) { if !w.is_null() && have.find_index({ h => !h.is_null() && h.same(w) }) is .Some(_) { return .Bool(true) } }; .Bool(false) }
+        "num_nulls" | "num_nonnulls" => { let n: i64 = 0; for d in a { if d.is_null() == (name == "num_nulls") { n += 1 } }; .Int(n) }
+
+        "version" => .Text("PostgreSQL ${VERSION} (Rewound) in Blood"), "current_database" | "current_catalog" => .Text(db.database.clone()), "current_schema" => .Text("public"), "current_schemas" => .List([.Text("pg_catalog"), .Text("public")]),
+        "current_user" | "session_user" | "pg_get_userbyid" => .Text(db.sessions[x.session].user.clone()), "pg_backend_pid" => .Int(db.sessions[x.session].pid.to_i64()), "inet_server_port" => .Int(5432), "txid_current" | "pg_current_xact_id" => .Int(x.xid.to_i64()),
+        "pg_is_in_recovery" => .Bool(false), "pg_postmaster_start_time" => .Int(0), "current_setting" => { let s = setting(db, x.session, std.text.lower(text_of(a[0]))); if s == "" && !db.sessions[x.session].settings.contains(std.text.lower(text_of(a[0]))) { if a.len() > 1 && a[1] is .Bool(true) { return .Null }; fail oops("42704", "unrecognized configuration parameter \"${text_of(a[0])}\"") }; .Text(s) }
+        "pg_typeof" => .Int(types[0].to_i64()), "to_regclass" => match (try regclass(db, text_of(a[0]))) { .Ok(d) => d, .Err(_) => .Null }, "format_type" => if a[0].is_null() { .Null } else { .Text(full_type_text(db, int_of(a[0]).to_u32(), if a[1].is_null() { -1 } else { int_of(a[1]) })) },
+        "hashtext" => .Int(std.hash.mix64(std.hash.crc32(text_of(a[0])).to_u64()).to_i32().to_i64()), "hashtextextended" => .Int(std.hash.mix64(std.hash.crc32(text_of(a[0])).to_u64().wrapping_add(int_of(a[1]).to_u64())).to_i64()),
+        "pg_get_expr" => a[0].clone(), "pg_get_constraintdef" => .Text(constraint_text(db, int_of(a[0]).to_u32())), "pg_get_indexdef" => .Text(index_text(db, int_of(a[0]).to_u32())), "obj_description" | "col_description" => .Null,
+        "pg_table_is_visible" | "pg_type_is_visible" | "has_table_privilege" | "has_schema_privilege" => .Bool(true), "pg_encoding_to_char" => .Text("UTF8"), "pg_total_relation_size" | "pg_relation_size" => .Int(8192),
+        "pg_get_serial_sequence" => { let n = split_name(text_of(a[0])); let .Some(t) = find_table(db, x.xid, n.schema, n.name) else { fail no_table(n) }; for s in db.sequences { if s.owner == db.tables[t].oid && s.name == "${db.tables[t].name}_${text_of(a[1])}_seq" { return .Text("${s.schema}.${s.name}") } }; .Null }
+        "pg_blocking_pids" => { let out: Vec<Datum> = []; for s in db.sessions { if s.pid.to_i64() == int_of(a[0]) { for w in s.waits_for { for o in db.sessions { if o.xact.xid == w && w != 0 { out.push(.Int(o.pid.to_i64())) } } } } }; .List(out) }
+        _ => fail oops("42883", "function ${name} does not exist"),
+    }
+}
+pub const VERSION: str = "19.0"
+
+priv fn has_key(j: Js, key: str) -> bool { match j { .Object(_) => j.member(key) is .Some(_), .List(items) => items.find_index({ i => i is .Text(s) && s == key }) is .Some(_), .Text(s) => s == key, _ => false } }
+priv fn without_nulls(j: Js) -> Js { match j { .Object(members) => .Object([Member { key: m.key.clone(), value: without_nulls(m.value) } for m in members if !(m.value is .Null)]), .List(items) => .List([without_nulls(i) for i in items]), _ => j.clone() } }
+priv fn pretty(j: Js, depth: u64, mut out: str) {
+    let space = "    ".repeat(depth + 1)
+    let (open, close, count): (str, str, u64) = match j { .Object(m) => ("{", "}", m.len()), .List(i) => ("[", "]", i.len()), _ => { out.push(j.to_text()); return } }
+    out.push(open)
+    for i in 0..count {
+        out.push(if i > 0 { ",\n${space}" } else { "\n${space}" })
+        match j { .Object(m) => { out.push("${json_text(m[i].key)}: "); pretty(m[i].value, depth + 1, mut out) }, .List(items) => pretty(items[i], depth + 1, mut out), _ => {} }
+    }
+    out.push("\n${"    ".repeat(depth)}${close}")
+}
+fn quote_ident(s: str) -> str {
+    let is_plain = s.len() > 0 && !std.text.is_ascii_digit(s.byte(0)) && !RESERVED.contains(" ${s} ")
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z') && b != '_' && !std.text.is_ascii_digit(b) { is_plain = false } }
+    if is_plain { s.clone() } else { "\"${s.replace("\"", "\"\"")}\"" }
+}
+fn quote_literal(s: str) -> str { let t = s.replace("'", "''"); if t.contains("\\") { "E'${t.replace("\\", "\\\\")}'" } else { "'${t}'" } }
+priv fn regex_split(s: str, pattern: str) -> Vec<str> fails { Stop } {
+    let m = matcher(pattern, "")?
+    let out: Vec<str> = []
+    let (from, at): (u64, u64) = (0, 0)
+    while at <= s.len() {
+        let .Some(hit) = regex.find_at(m, s, at) else { break }
+        if hit.hi == hit.lo { if hit.hi >= s.len() { break }; if hit.lo == from { at = hit.hi + 1 + rest_of(s, hit.hi); if hit.lo == 0 { let end = at; if end < s.len() && regex.find_at(m, s, end) is .Some(_) { out.push(s[from..end].clone()); from = end } }; continue } }
+        out.push(s[from..hit.lo].clone())
+        from = hit.hi
+        at = std.num.max(hit.hi, at + 1)
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+/// `to_char` for numbers: `9`, `0`, `.`, `,` and `FM`.
+priv fn number_format(n: Num, format: str) -> str {
+    let is_short = format.starts_with("FM")
+    let f = if is_short { format[2..format.len()].clone() } else { format.clone() }
+    let point = f.find(".") ?? f.len()
+    let scale: i64 = 0
+    for i in point..f.len() { if f.byte(i) == '9' || f.byte(i) == '0' { scale += 1 } }
+    let text = n.round(scale).to_text().replace("-", "")
+    let dot = text.find(".") ?? text.len()
+    let digits = if text[0..dot] == "0" { "" } else { text[0..dot].clone() }
+    let out = ""
+    let (i, left): (u64, u64) = (point, digits.len())
+    let forced: u64 = f.find("0") ?? point
+    while i > 0 {
+        i -= 1
+        let b = f.byte(i)
+        if b == '9' || b == '0' { if left > 0 { left -= 1; out = "${digits[left..left + 1]}${out}" } else if i >= forced { out = "0${out}" } else if !is_short { out = " ${out}" } }
+        else if b == ',' { if left > 0 || i > forced { out = ",${out}" } else if !is_short { out = " ${out}" } } else { out = "${f[i..i + 1]}${out}" }
+    }
+    if left > 0 { return "#".repeat(f.len()) }
+    let sign = if n.neg { "-" } else if is_short { "" } else { " " }
+    let at = out.len() - out.trim_start().len()
+    out = "${out[0..at]}${sign}${out[at..out.len()]}"
+    if scale > 0 { let tail = text[dot..text.len()].clone(); if is_short { let least = f.rfind("0") ?? 0; while tail.ends_with("0") && point + tail.len() - 1 > least { tail = tail[0..tail.len() - 1].clone() } }; out.push(tail) }
+    out
+}
+
+/// Functions with an effect, or with another result each time. They run once, also when their statement runs again.
+fn call_effect(mut db: Db, mut x: Run, name: str, a: Vec<Datum>) -> Datum fails { Stop } {
+    let (key, second): (i64, i64) = if a.len() > 1 { (int_of(a[0]), int_of(a[1])) } else if a.len() > 0 { (int_of(a[0]), std.i64.MIN) } else { (0, 0) }
+    match name {
+        "random" => { let r = next_random(mut db); if a.len() == 2 { .Int(key + (r % (second - key + 1).to_u64()).to_i64()) } else { .Float((r >> 11).to_f64() / 9_007_199_254_740_992.0) } }
+        "clock_timestamp" => .Int(db.now_us),
+        "gen_random_uuid" | "uuid_generate_v4" | "uuidv4" | "uuidv7" => {
+            let (p, q) = (next_random(mut db), next_random(mut db))
+            let version: u64 = if name == "uuidv7" { 7 } else { 4 }
+            let top = if version == 7 { ((db.now_us / 1000).to_u64() << 16) | (p & 0xfff) } else { p & 0xffff_ffff_ffff_0fff }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_u64_be(top | (version << 12))
+            bytes.push_u64_be((q & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000)
+            .Text(uuid_text(std.enc.hex_str(bytes)))
+        }
+        "nextval" | "setval" | "currval" => {
+            let i = db.sequences.find_index({ s => s.oid.to_i64() == key }) ?? fail oops("42P01", "that is no sequence")
+            if name == "currval" { for (oid, value) in db.sessions[x.session].sequences.entries() { if oid.to_i64() == key { return .Int(value) } }; fail oops("55000", "currval of sequence \"${db.sequences[i].name}\" is not yet defined in this session") }
+            if name == "setval" { db.sequences[i].value = second; db.sequences[i].is_called = a.len() < 3 || a[2] is .Bool(true); return .Int(second) }
+            if db.sequences[i].is_called { db.sequences[i].value += db.sequences[i].step } else { db.sequences[i].is_called = true }
+            let value = db.sequences[i].value
+            db.sessions[x.session].sequences.insert(db.sequences[i].oid, value)
+            db.sessions[x.session].last_sequence = .Some(value)
+            .Int(value)
+        }
+        "lastval" => .Int(db.sessions[x.session].last_sequence ?? fail oops("55000", "lastval is not yet defined in this session")),
+        "pg_notify" => { db.sessions[x.session].xact.notes.push((text_of(a[0]), text_of(a[1]))); .Text("") }
+        "set_config" => { set_setting(mut db, x.session, text_of(a[0]), .Some(text_of(a[1])), a[2] is .Bool(true)); a[1].clone() }
+        "pg_sleep" => {
+            let until = x.began_us + (float_of(a[0]) * 1_000_000.0).to_i64()
+            if db.now_us >= until { return .Text("") }
+            db.sessions[x.session].sleeps_until = .Some(until)
+            fail wait_for(mut db, x, [], .None)
+        }
+        "pg_advisory_unlock" | "pg_advisory_unlock_shared" => {
+            let found = db.advisory.find_index({ l => l.key == key && l.second == second && l.session == x.session && l.xid == 0 && l.is_shared == name.ends_with("_shared") })
+            if found is .Some(i) { let _: Option<Advisory> = try db.advisory.remove(i); db.is_freed = true; return .Bool(true) }
+            .Bool(false)
+        }
+        "pg_advisory_unlock_all" => { db.advisory.retain({ l => l.session != x.session || l.xid != 0 }); db.is_freed = true; .Text("") }
+        _ => {
+            let others = lock_advisory(mut db, x, key, second, name.ends_with("_shared"), !name.contains("_xact_"))
+            if name.contains("_try_") { return .Bool(others.is_empty()) }
+            if !others.is_empty() { fail wait_for(mut db, x, others, .None) }
+            .Text("")
+        }
+    }
+}
+
+/// The rows of a function that makes a set.
+fn set_rows(mut db: Db, mut x: Run, name: str, a: Vec<Datum>, types: Vec<u32>, out: [Out]) -> Vec<Vec<Datum>> fails { Stop } {
+    let rows: Vec<Vec<Datum>> = []
+    if name == "unnest" {
+        let lists = [flat(list_of_datum(d)) for d in a]
+        let most: u64 = 0
+        for l in lists { most = std.num.max(most, l.len()) }
+        for i in 0..most { rows.push([if i < l.len() { l[i].clone() } else { Datum.Null } for l in lists]) }
+        return rows
+    }
+    if is_set_function(name) || name.ends_with("_to_recordset") || name.ends_with("_to_record") { for d in a { if d.is_null() { return rows } } }
+    match name {
+        "generate_series" => {
+            if a[0] is .Num(from) {
+                let step = if a.len() > 2 { if a[2] is .Num(s) { s.clone() } else { Num.from_i64(1) } } else { Num.from_i64(1) }
+                let .Num(to) = a[1] else { return rows }
+                if step.is_zero() { fail oops("22023", "step size cannot equal zero") }
+                let at = from.clone()
+                while !(at.compare(to) is .Greater) != step.neg || at.compare(to) is .Equal { rows.push([.Num(at.clone())]); at = at.add(step) }
+                return rows
+            }
+            let (at, to) = (int_of(a[0]), int_of(a[1]))
+            if a.len() > 2 { if a[2] is .Span(s) {
+                if s.length() == 0 { fail oops("22023", "step size cannot equal zero") }
+                let n: i64 = 0
+                while if s.length() > 0 { at <= to } else { at >= to } { rows.push([.Int(at)]); n += 1; at = add_span(at, s) }
+                return rows
+            } }
+            let step = if a.len() > 2 { int_of(a[2]) } else { 1 }
+            if step == 0 { fail oops("22023", "step size cannot equal zero") }
+            while if step > 0 { at <= to } else { at >= to } { rows.push([.Int(at)]); at += step }
+        }
+        "generate_subscripts" => for i in 0..list_of_datum(a[0]).len() { rows.push([.Int(i.to_i64() + 1)]) },
+        "jsonb_array_elements" | "json_array_elements" | "jsonb_array_elements_text" | "json_array_elements_text" => {
+            let .List(items) = js_of(a[0]) else { fail oops("22023", "cannot extract elements from ${if js_of(a[0]) is .Object(_) { "an object" } else { "a scalar" }}") }
+            for i in items { rows.push([if name.ends_with("_text") { js_text(.Some(i.clone())) } else { json_datum(.Some(i.clone()), out[0].ty) }]) }
+        }
+        "jsonb_object_keys" | "json_object_keys" => { let .Object(members) = js_of(a[0]) else { fail oops("22023", "cannot call ${name} on a non-object") }; for m in members { rows.push([.Text(m.key.clone())]) } }
+        "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text" => { let .Object(members) = js_of(a[0]) else { fail oops("22023", "cannot call ${name} on a non-object") }; for m in members { rows.push([.Text(m.key.clone()), if name.ends_with("_text") { js_text(.Some(m.value.clone())) } else { json_datum(.Some(m.value.clone()), out[1].ty) }]) } }
+        "jsonb_to_recordset" | "json_to_recordset" | "jsonb_to_record" | "json_to_record" => {
+            let j = js_of(a[0])
+            let items: Vec<Js> = if name.ends_with("set") { if j is .List(l) { l.clone() } else { fail oops("22023", "cannot call ${name} on a non-array") } } else { [j] }
+            for i in items {
+                let row: Vec<Datum> = []
+                for o in out {
+                    if o.name == "ordinality" { continue }
+                    let found = i.member(o.name)
+                    row.push(match found { .None | .Some(.Null) => .Null, .Some(v) => if o.ty == JSONB { .Json(v.clone()) } else if o.ty == JSON { .Text(v.to_text()) } else { let s = if v is .Text(t) { t.clone() } else { v.to_text() }; if v is .List(l) { if item_type(o.ty) != 0 { let list: Vec<Datum> = []; for e in l { list.push(if e is .Null { .Null } else { read_value(db, text_of(js_text(.Some(e.clone()))), item_type(o.ty))? }) }; row.push(.List(list)); continue } }; cast(db, read_value(db, s, o.ty)?, o.ty, o.ty, o.mod, false)? } })
+                }
+                rows.push(row)
+            }
+        }
+        "string_to_table" => for p in text_of(a[0]).split(text_of(a[1])) { rows.push([.Text(p.clone())]) },
+        "regexp_split_to_table" => for p in regex_split(text_of(a[0]), text_of(a[1]))? { rows.push([.Text(p.clone())]) },
+        // Any other function makes one row.
+        _ => {
+            let args: Vec<Ex> = [.Const(d.clone()) for d in a]
+            let i = FUNCTIONS.find_index({ f => f.0 == name }) ?? 0
+            rows.push([eval(mut db, mut x, .Call { name: name.clone(), args, types: types.clone(), ty: out[0].ty, is_strict: !FUNCTIONS[i].2.starts_with("!") })?])
+        }
+    }
+    rows
+}

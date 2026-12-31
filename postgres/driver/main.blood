@@ -1,0 +1,32 @@
+/// One line in: `open`, `data SESSION BASE64`, `close SESSION`, `wake`, `crash`, each with the time in microseconds at its end.
+/// Lines out: `data SESSION BASE64`, `end SESSION`, and then `due TIME` or `due -`, which ends the answer.
+namespace postgres_driver
+
+priv fn answer(mut db: postgres.Db) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = ""
+    for s in db.take() { out.push(if s.is_end { "end ${s.session}\n" } else { "data ${s.session} ${std.enc.base64_str(s.bytes, .Standard)}\n" }) }
+    out.push(match db.due() { .Some(t) => "due ${t}\n", .None => "due -\n" })
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let db = postgres.Db.new(1, 0)
+            let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 28))
+            while r.next_line()? is .Some(line) {
+                let parts = line.split(" ")
+                let now = std.num.parse_i64(parts[parts.len() - 1])?
+                match parts[0] {
+                    "open" => { let _ = db.open() }
+                    "data" => { let bytes = std.enc.base64_decode_vec(parts[2], .Standard)?; db.receive(std.num.parse_u64(parts[1])?, bytes, now) }
+                    "close" => db.close(std.num.parse_u64(parts[1])?, now),
+                    "crash" => db.crash(),
+                    _ => db.wake(now),
+                }
+                answer(mut db)?
+            }
+            0
+        } catch { _ => 1 }
+    }
+}

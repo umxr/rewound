@@ -1,0 +1,405 @@
+/// The state of a database: transactions, versions of rows, locks, and how a statement waits.
+///
+/// A statement that has to wait stops as a whole, with `Stop.Wait`, and runs again from its start when the other transaction has ended.
+/// It sees the same rows then, because its snapshot is the same. What it did before to the database is on its tape: the second run
+/// gets those results from there and does nothing twice.
+namespace postgres
+
+pub struct Db {
+    tables: Vec<Table> = [], sequences: Vec<Sequence> = [], enums: Vec<Enum> = [], schemas: Vec<str> = ["public"],
+    /// For each transaction the number of its commit, 0 while it runs, or `ABORTED`. A snapshot is the number of the last commit.
+    states: Vec<u64> = [0], commits: u64 = 0,
+    sessions: Vec<Session> = [], table_locks: Vec<TableLock> = [], advisory: Vec<Advisory> = [], serials: Vec<Serial> = [],
+    last_oid: u32 = 16_384, last_wait: u64 = 0, last_pid: u32 = 100,
+    random: u64 = 1, database: str = "postgres",
+    /// Microseconds since 1970.
+    now_us: i64 = 0,
+    /// Changes with each table, so that plans that are older get made again.
+    version: u64 = 1,
+    /// A lock got free although its transaction goes on.
+    is_freed: bool = false,
+    max_connections: str = "100",
+    /// `run` keeps the first error instead of a client.
+    is_noting: bool = false, noted: Option<Oops> = .None,
+    /// What goes to the clients, in order.
+    out: Vec<Sent> = [],
+}
+pub struct Sent { session: u64, bytes: std.bytes.Bytes, is_end: bool = false }
+pub const ABORTED: u64 = 18_446_744_073_709_551_615
+
+pub struct TableLock { table: u32, xid: u64, mode: u64 }
+/// `xid` is 0 for a lock of the session.
+pub struct Advisory { key: i64, second: i64, session: u64, xid: u64, is_shared: bool }
+
+@derive(Eq, Copy)
+pub enum Isolation { ReadCommitted, RepeatableRead, Serializable }
+
+pub struct Xact {
+    /// 0 without a transaction.
+    xid: u64 = 0, isolation: Isolation = .ReadCommitted, is_read_only: bool = false,
+    /// Of the whole transaction, unless it is READ COMMITTED.
+    snapshot: Option<u64> = .None,
+    began_us: i64 = 0, command: u64 = 0, undo: Vec<Undo> = [], marks: Vec<(str, u64)> = [],
+    /// Made for one statement, and not by `BEGIN`.
+    is_implicit: bool = false, has_failed: bool = false,
+    notes: Vec<(str, str)> = [], deferred: Vec<Later> = [],
+}
+pub enum Undo {
+    Made { table: u64, version: u64 }, Ended { table: u64, version: u64 }, Locked { table: u64, row: u64, strength: Strength }, TableLocked { table: u32, mode: u64 },
+    TableMade(u64), TableWas { at: u64, table: Table }, SequenceMade(u64), SequenceWas { at: u64, sequence: Sequence }, EnumMade(u64), EnumWas { at: u64, it: Enum }, SchemaMade(str), SchemaDropped(str), SettingWas { name: str, value: Option<str> },
+}
+
+/// What a statement did, for its next run.
+pub enum Effect { Value(Datum), Version(Option<u64>), Versions(Vec<u64>) }
+
+/// Checks of foreign keys, which come after all rows of a statement, or at the commit.
+pub enum Later { Child { table: u64, foreign: u64, values: Vec<Datum> }, Parent { table: u64, before: Vec<Datum>, after: Option<Vec<Datum>> } }
+
+pub struct Frame { row: Vec<Datum>, ids: Vec<u64>, aggs: Vec<Datum> = [], wins: Vec<Datum> = [] }
+
+/// One statement while it runs.
+pub struct Run {
+    session: u64, xid: u64, params: Vec<Datum> = [], snapshot: u64 = 0, command: u64 = 0, isolation: Isolation = .ReadCommitted, began_us: i64 = 0,
+    frames: Vec<Frame> = [], held: Vec<Vec<Datum>> = [], ctes: Map<u64, Vec<Vec<Datum>>> = Map.new(), cache: Map<u64, Vec<Vec<Datum>>> = Map.new(),
+    tape: Vec<Effect> = [], at: u64 = 0, later: Vec<Later> = [], notices: Vec<Oops> = [],
+}
+/// Back to the start, with the tape.
+fn Run.rewind(mut x: Run) { x.frames = []; x.held = []; x.ctes = Map.new(); x.cache = Map.new(); x.at = 0; x.later = []; x.notices = [] }
+fn Run.replayed(mut x: Run) -> Option<Effect> { if x.at < x.tape.len() { x.at += 1; .Some(x.tape[x.at - 1].clone()) } else { .None } }
+fn Run.record(mut x: Run, move e: Effect) { x.tape.push(e); x.at += 1 }
+
+fn next_random(mut db: Db) -> u64 { db.random = std.hash.mix64(db.random.wrapping_add(0x9e37_79b9_7f4a_7c15)); db.random }
+fn next_oid(mut db: Db) -> u32 { db.last_oid += 2; db.last_oid }
+
+// Which versions a statement sees.
+
+fn is_committed(db: Db, xid: u64) -> bool { xid == 0 || (db.states[xid] != 0 && db.states[xid] != ABORTED) }
+fn is_running(db: Db, xid: u64) -> bool { xid != 0 && db.states[xid] == 0 }
+priv fn is_before(db: Db, xid: u64, snapshot: u64) -> bool { xid == 0 || (db.states[xid] != 0 && db.states[xid] <= snapshot) }
+fn is_visible(db: Db, x: Run, v: Version) -> bool {
+    if v.is_dead { return false }
+    if v.xmin == x.xid { if v.cmin >= x.command { return false } } else if !is_before(db, v.xmin, x.snapshot) { return false }
+    if v.xmax == 0 { return true }
+    if v.xmax == x.xid { v.cmax >= x.command } else { !is_before(db, v.xmax, x.snapshot) }
+}
+
+/// Stops the statement until one of these transactions has ended.
+fn wait_for(mut db: Db, x: Run, xids: Vec<u64>, wants: Option<(u32, u64)>) -> Stop {
+    db.sessions[x.session].waits_for = xids.clone()
+    db.sessions[x.session].wants = wants
+    .Wait
+}
+
+// Locks of rows.
+
+fn is_conflict(a: Strength, b: Strength) -> bool {
+    match a { .KeyShare => b == .Update, .Share => b == .NoKeyUpdate || b == .Update, .NoKeyUpdate => b != .KeyShare, .Update => true }
+}
+
+/// Locks the row of `version`. The result is its newest version, which can be another, or `.None` if it is gone or skipped.
+fn lock_row(mut db: Db, mut x: Run, table: u64, version: u64, strength: Strength, on_lock: OnLock) -> Option<u64> fails { Stop } {
+    if x.replayed() is .Some(e) { return if e is .Version(v) { v } else { .None } }
+    let row = db.tables[table].versions[version].row
+    let others: Vec<u64> = []
+    let has_it = false
+    if db.tables[table].locks.get_view(row) is .Some(list) {
+        for l in list { if l.xid != x.xid { if is_conflict(strength, l.strength) { others.push(l.xid) } } else if l.strength >= strength { has_it = true } }
+    }
+    if !others.is_empty() {
+        if on_lock == .Skip { x.record(.Version(.None)); return .None }
+        if on_lock == .Fail { fail oops("55P03", "could not obtain lock on row in relation \"${db.tables[table].name}\"") }
+        fail wait_for(mut db, x, others, .None)
+    }
+    // Follow what others did to it.
+    let at = version
+    while true {
+        let v = db.tables[table].versions[at]
+        if v.xmax == 0 || v.is_dead { break }
+        if v.xmax == x.xid {
+            // This transaction itself has changed it: in an earlier command, the newer version is what counts.
+            if v.cmax >= x.command { x.record(.Version(.None)); return .None }
+        } else if x.isolation != .ReadCommitted { fail oops("40001", if v.next is .Some(_) { "could not serialize access due to concurrent update" } else { "could not serialize access due to concurrent delete" }) }
+        match v.next { .Some(n) => at = n, .None => { x.record(.Version(.None)); return .None } }
+    }
+    if !has_it {
+        let list = db.tables[table].locks.get_cloned(row) ?? []
+        list.push(RowLock { xid: x.xid, strength })
+        db.tables[table].locks.insert(row, list)
+        db.sessions[x.session].xact.undo.push(.Locked { table, row, strength })
+    }
+    x.record(.Version(.Some(at)))
+    .Some(at)
+}
+priv fn unlock_row(mut db: Db, table: u64, row: u64, xid: u64, strength: Strength) {
+    let list = db.tables[table].locks.get_cloned(row) ?? return
+    if list.find_index({ l => l.xid == xid && l.strength == strength }) is .Some(i) { let _: Option<RowLock> = try list.remove(i) }
+    if list.is_empty() { let _ = db.tables[table].locks.remove(row) } else { db.tables[table].locks.insert(row, list) }
+}
+
+// Locks of tables. The numbers are the eight modes of PostgreSQL, from ACCESS SHARE to ACCESS EXCLUSIVE.
+
+pub const ACCESS_SHARE: u64 = 1
+pub const ROW_SHARE: u64 = 2
+pub const ROW_EXCLUSIVE: u64 = 3
+pub const SHARE: u64 = 5
+pub const ACCESS_EXCLUSIVE: u64 = 8
+priv const CONFLICTS: [u64; 9] = [0, 0b1_0000_0000, 0b1_1000_0000, 0b1_1110_0000, 0b1_1111_0000, 0b1_1101_1000, 0b1_1111_1000, 0b1_1111_1100, 0b1_1111_1110]
+priv fn modes_conflict(a: u64, b: u64) -> bool { (CONFLICTS[a] >> b) & 1 == 1 }
+
+fn lock_table(mut db: Db, mut x: Run, table: u32, mode: u64, no_wait: bool) fails { Stop } {
+    let others: Vec<u64> = []
+    for l in db.table_locks {
+        if l.table != table { continue }
+        if l.xid == x.xid { if l.mode >= mode && l.mode != 4 { return } } else if modes_conflict(mode, l.mode) { others.push(l.xid) }
+    }
+    // Whoever came first gets it first: one that waits for the whole table also holds up those that come after it.
+    let own = db.sessions[x.session].wait_order
+    for s in db.sessions { if s.wants is .Some(w) { if w.0 == table && s.xact.xid != x.xid && (own == 0 || s.wait_order < own) && modes_conflict(mode, w.1) { others.push(s.xact.xid) } } }
+    if !others.is_empty() {
+        if no_wait { fail oops("55P03", "could not obtain lock on relation \"${db.tables[table_at(db, table) ?? 0].name}\"") }
+        fail wait_for(mut db, x, others, .Some((table, mode)))
+    }
+    db.table_locks.push(TableLock { table, xid: x.xid, mode })
+    db.sessions[x.session].xact.undo.push(.TableLocked { table, mode })
+}
+
+/// Whether the lock is free now, and takes it then.
+fn lock_advisory(mut db: Db, x: Run, key: i64, second: i64, is_shared: bool, for_session: bool) -> Vec<u64> {
+    let others: Vec<u64> = []
+    for l in db.advisory { if l.key == key && l.second == second && l.session != x.session && !(l.is_shared && is_shared) { others.push(if l.xid != 0 { l.xid } else { SESSION_BIT | l.session }) } }
+    if others.is_empty() { db.advisory.push(Advisory { key, second, session: x.session, xid: if for_session { 0 } else { x.xid }, is_shared }) }
+    others
+}
+/// Marks a session instead of a transaction in `waits_for`.
+pub const SESSION_BIT: u64 = 0x8000_0000_0000_0000
+
+// Changes of rows.
+
+/// Ends a version, because of a deletion or because `store` will make the next.
+fn end_version(mut db: Db, mut x: Run, table: u64, version: u64) {
+    if x.replayed() is .Some(_) { return }
+    db.tables[table].versions[version].xmax = x.xid
+    db.tables[table].versions[version].cmax = x.command
+    db.sessions[x.session].xact.undo.push(.Ended { table, version })
+    x.record(.Version(.None))
+    note_write(mut db, x, table, version)
+}
+
+/// The values that an index has for a row, or `.None` if the row is not in it or cannot conflict.
+fn index_key(mut db: Db, mut x: Run, index: Index, values: Vec<Datum>) -> Option<Vec<Datum>> fails { Stop } {
+    let is_simple = index.where is .None && !index.columns.contains(NO_COLUMN)
+    if is_simple {
+        let key = [if c < values.len() { values[c].clone() } else { Datum.Null } for c in index.columns]
+        if !index.nulls_are_equal { for k in key { if k.is_null() { return .None } } }
+        return .Some(key)
+    }
+    x.frames.push(Frame { row: values.clone(), ids: [] })
+    let out: Option<Vec<Datum>> = .None
+    let is_in = match index.where { .Some(w) => eval(mut db, mut x, w)? is .Bool(true), .None => true }
+    if is_in {
+        let key: Vec<Datum> = []
+        for k in index.keys { key.push(eval(mut db, mut x, k)?) }
+        let has_null = false
+        for k in key { if k.is_null() { has_null = true } }
+        if !has_null || index.nulls_are_equal { out = .Some(key) }
+    }
+    let _: Option<Frame> = try x.frames.pop()
+    out
+}
+
+/// The live version that has the same key, if there is one. Waits for a transaction that might make or end one.
+fn find_conflict(mut db: Db, mut x: Run, table: u64, index: Index, values: Vec<Datum>) -> Option<u64> fails { Stop } {
+    let .Some(key) = index_key(mut db, mut x, index, values)? else { return .None }
+    let is_simple = index.where is .None && !index.columns.contains(NO_COLUMN)
+    let i = db.tables[table].versions.len()
+    while i > 0 {
+        i -= 1
+        let v = db.tables[table].versions[i]
+        if v.is_dead || (v.xmax != 0 && (v.xmax == x.xid || is_committed(db, v.xmax))) { continue }
+        if is_simple {
+            let is_same = true
+            for n in 0..key.len() { let c = index.columns[n]; let have: Datum = if c < v.values.len() { v.values[c].clone() } else { db.tables[table].columns[c].missing.clone() }; if have.is_null() != key[n].is_null() || !have.same(key[n]) { is_same = false; break } }
+            if !is_same { continue }
+        } else {
+            let other = v.values.clone()
+            let .Some(have) = index_key(mut db, mut x, index, other)? else { continue }
+            let is_same = true
+            for n in 0..key.len() { if have[n].is_null() != key[n].is_null() || !have[n].same(key[n]) { is_same = false } }
+            if !is_same { continue }
+        }
+        let (xmin, xmax) = (db.tables[table].versions[i].xmin, db.tables[table].versions[i].xmax)
+        if xmin != x.xid && is_running(db, xmin) { fail wait_for(mut db, x, [xmin], .None) }
+        if xmax != 0 { fail wait_for(mut db, x, [xmax], .None) }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Writes a new version, for a new row if `row` is 0. Its unique keys must be free.
+fn store(mut db: Db, mut x: Run, table: u64, values: Vec<Datum>, row: u64, before: Option<u64>) -> u64 fails { Stop } {
+    if x.replayed() is .Some(e) { return if e is .Version(.Some(v)) { v } else { 0 } }
+    for i in 0..db.tables[table].indexes.len() {
+        if !db.tables[table].indexes[i].is_unique { continue }
+        let index = db.tables[table].indexes[i].clone()
+        if find_conflict(mut db, mut x, table, index, values)? is .Some(_) { fail duplicate(mut db, mut x, table, index, values)? }
+    }
+    let number = row
+    if number == 0 { db.tables[table].last_row += 1; number = db.tables[table].last_row }
+    let at = db.tables[table].versions.len()
+    db.tables[table].versions.push(Version { row: number, values: values.clone(), xmin: x.xid, cmin: x.command })
+    if before is .Some(b) { db.tables[table].versions[b].next = .Some(at) }
+    db.sessions[x.session].xact.undo.push(.Made { table, version: at })
+    x.record(.Version(.Some(at)))
+    note_write(mut db, x, table, at)
+    at
+}
+priv fn duplicate(mut db: Db, mut x: Run, table: u64, index: Index, values: Vec<Datum>) -> Stop fails { Stop } {
+    let key = index_key(mut db, mut x, index, values)? ?? []
+    let t = db.tables[table]
+    let names = [ex_text(db, t, k) for k in index.keys]
+    let shown = [if index.columns[i] == NO_COLUMN { key[i].to_text(TEXT) } else { show_value(db, key[i], t.columns[index.columns[i]].ty) } for i in 0..key.len()]
+    .Error(Oops { code: "23505", message: "duplicate key value violates unique constraint \"${index.name}\"", detail: "Key (${std.text.join(names, ", ")})=(${std.text.join(shown, ", ")}) already exists.", table: t.name.clone(), constraint: index.name.clone() })
+}
+
+// Transactions.
+
+fn begin(mut db: Db, session: u64, is_implicit: bool) {
+    db.states.push(0)
+    let isolation: Isolation = match setting(db, session, "default_transaction_isolation") { "serializable" => .Serializable, "repeatable read" => .RepeatableRead, _ => .ReadCommitted }
+    db.sessions[session].xact = Xact { xid: db.states.len() - 1, isolation, is_implicit, began_us: db.now_us, is_read_only: setting(db, session, "default_transaction_read_only") == "on" }
+}
+
+/// Takes back what a transaction did, from the last to the one at `to`.
+fn undo_to(mut db: Db, session: u64, to: u64) {
+    let xid = db.sessions[session].xact.xid
+    while db.sessions[session].xact.undo.len() > to {
+        let .Ok(u) = try db.sessions[session].xact.undo.pop() else { return }
+        match move u {
+            .Made { table, version } => db.tables[table].versions[version].is_dead = true,
+            .Ended { table, version } => { db.tables[table].versions[version].xmax = 0; db.tables[table].versions[version].next = .None }
+            .Locked { table, row, strength } => unlock_row(mut db, table, row, xid, strength),
+            .TableLocked { table, mode } => if db.table_locks.find_index({ l => l.table == table && l.xid == xid && l.mode == mode }) is .Some(i) { let _: Option<TableLock> = try db.table_locks.remove(i) },
+            .TableMade(i) => { db.tables[i].is_dropped = true; db.version += 1 }
+            .TableWas { at, table } => { db.tables[at] = table; db.version += 1 }
+            .SequenceMade(i) => db.sequences[i].is_dropped = true,
+            .SequenceWas { at, sequence } => db.sequences[at] = sequence,
+            .EnumMade(i) => { db.enums[i].is_dropped = true; db.version += 1 }
+            .EnumWas { at, it } => { db.enums[at] = it; db.version += 1 }
+            .SchemaMade(name) => if db.schemas.find_index({ s => s == name }) is .Some(i) { let _: Option<str> = try db.schemas.remove(i) },
+            .SchemaDropped(name) => db.schemas.push(name),
+            .SettingWas { name, value } => { let key = if name.starts_with("\0") { name[1..name.len()].clone() } else { name }; match value { .Some(v) => { db.sessions[session].settings.insert(key, v) }, .None => { let _ = db.sessions[session].settings.remove(key) } } }
+        }
+    }
+}
+
+fn abort(mut db: Db, session: u64) {
+    let xid = db.sessions[session].xact.xid
+    if xid == 0 { return }
+    undo_to(mut db, session, 0)
+    db.states[xid] = ABORTED
+    end_serial(mut db, xid, false)
+    finish(mut db, session)
+}
+/// The deferred checks have passed, and nothing can fail any more.
+fn commit(mut db: Db, session: u64) {
+    let xid = db.sessions[session].xact.xid
+    if xid == 0 { return }
+    db.commits += 1
+    db.states[xid] = db.commits
+    for i in 0..db.tables.len() { if db.tables[i].dropped_by == xid { db.tables[i].is_dropped = true; db.tables[i].versions = []; db.version += 1 } }
+    end_serial(mut db, xid, true)
+    let locals: Vec<(str, Option<str>)> = []
+    for u in db.sessions[session].xact.undo {
+        match u { .Locked { table, row, strength } => unlock_row(mut db, table, row, xid, strength), .TableMade(i) => db.tables[i].made_by = 0, .SequenceMade(i) => db.sequences[i].made_by = 0, .SettingWas { name, value } => if name.starts_with("\0") { locals.push((name[1..name.len()].clone(), value.clone())) }, _ => {} }
+    }
+    // `SET LOCAL` ends here.
+    while locals.len() > 0 { let .Ok(l) = try locals.pop() else { break }; match l.1 { .Some(v) => { db.sessions[session].settings.insert(l.0.clone(), v.clone()) }, .None => { let _ = db.sessions[session].settings.remove(l.0) } } }
+    let notes = std.mem.replace(mut db.sessions[session].xact.notes, [])
+    finish(mut db, session)
+    for (channel, payload) in notes { tell(mut db, session, channel, payload) }
+}
+priv fn finish(mut db: Db, session: u64) {
+    let xid = db.sessions[session].xact.xid
+    db.table_locks.retain({ l => l.xid != xid })
+    db.advisory.retain({ l => l.xid != xid })
+    db.sessions[session].xact = Xact {}
+}
+
+// SERIALIZABLE: which transactions read what others wrote at the same time.
+
+/// `ins` are those that read what this one wrote, and `outs` those that wrote what this one read.
+pub struct Serial { xid: u64, began: u64, ended: u64 = 0, reads: Vec<Read> = [], writes: Vec<(u64, u64)> = [], ins: Vec<u64> = [], outs: Vec<u64> = [], is_doomed: bool = false }
+/// A whole table, or only the rows with these values in these columns.
+pub struct Read { table: u64, columns: Vec<u64>, key: Vec<Datum> }
+
+fn serial_at(db: Db, xid: u64) -> Option<u64> { db.serials.find_index({ s => s.xid == xid }) }
+priv fn overlaps(db: Db, a: Serial, b: Serial) -> bool { (a.ended == 0 || a.ended > b.began) && (b.ended == 0 || b.ended > a.began) }
+
+fn note_read(mut db: Db, x: Run, move read: Read) fails { Stop } {
+    if x.isolation != .Serializable { return }
+    let .Some(me) = serial_at(db, x.xid) else { return }
+    if db.serials[me].is_doomed { fail not_serial("Canceled on conflict out to old pivot.") }
+    for i in 0..db.serials.len() {
+        if i == me || !overlaps(db, db.serials[i], db.serials[me]) { continue }
+        for (table, version) in db.serials[i].writes { if table == read.table && covers(db, read, version) && is_new(db, x, table, version) { add_edge(mut db, me, i)?; break } }
+    }
+    db.serials[me].reads.push(read)
+}
+/// Whether the snapshot of `x` does not have this change.
+priv fn is_new(db: Db, x: Run, table: u64, version: u64) -> bool { let v = db.tables[table].versions[version]; !is_before(db, v.xmin, x.snapshot) && v.xmin != x.xid || (v.xmax != 0 && v.xmax != x.xid && !is_before(db, v.xmax, x.snapshot)) }
+priv fn covers(db: Db, r: Read, version: u64) -> bool {
+    if version >= db.tables[r.table].versions.len() { return false }
+    let v = db.tables[r.table].versions[version]
+    for i in 0..r.columns.len() { if r.columns[i] < v.values.len() && !v.values[r.columns[i]].same(r.key[i]) { return false } }
+    true
+}
+priv fn note_write(mut db: Db, x: Run, table: u64, version: u64) {
+    if x.isolation != .Serializable { return }
+    let .Some(me) = serial_at(db, x.xid) else { return }
+    db.serials[me].writes.push((table, version))
+    for i in 0..db.serials.len() {
+        if i == me || !overlaps(db, db.serials[i], db.serials[me]) { continue }
+        let is_read = false
+        for r in db.serials[i].reads { if r.table == table && covers(db, r, version) { is_read = true; break } }
+        // Whoever has to go learns it at its next step.
+        if is_read { let r: Result<(), Stop> = try add_edge(mut db, i, me); if r is .Err(_) { db.serials[me].is_doomed = true } }
+    }
+}
+/// `from` read what `to` wrote. Two such edges in a row are a danger if the last of the three committed first.
+priv fn add_edge(mut db: Db, from: u64, to: u64) fails { Stop } {
+    let (a, b) = (db.serials[from].xid, db.serials[to].xid)
+    if !db.serials[from].outs.contains(b) { db.serials[from].outs.push(b) }
+    if !db.serials[to].ins.contains(a) { db.serials[to].ins.push(a) }
+    for pivot in [from, to] {
+        if !is_pivot(db, pivot) { continue }
+        if db.serials[pivot].ended == 0 { db.serials[pivot].is_doomed = true } else { fail not_serial("Canceled on conflict out to pivot ${db.serials[pivot].xid}, during read.") }
+    }
+}
+priv fn is_pivot(db: Db, i: u64) -> bool {
+    let s = db.serials[i]
+    if s.ins.is_empty() { return false }
+    for o in s.outs {
+        let .Some(n) = serial_at(db, o) else { continue }
+        let end = db.serials[n].ended
+        if end == 0 || end == ABORTED { continue }
+        let is_first = s.ended == 0 || end < s.ended
+        for k in s.ins { if serial_at(db, k) is .Some(m) { let other = db.serials[m].ended; if k != o && other != 0 && other < end { continue }; if is_first && other != ABORTED { return true } } }
+    }
+    false
+}
+fn not_serial(reason: str) -> Stop { .Error(Oops { code: "40001", message: "could not serialize access due to read/write dependencies among transactions", detail: "Reason code: ${reason}", hint: "The transaction might succeed if retried." }) }
+fn check_serial(db: Db, xid: u64) fails { Stop } {
+    let .Some(i) = serial_at(db, xid) else { return }
+    if db.serials[i].is_doomed || is_pivot(db, i) { fail not_serial("Canceled on identification as a pivot, during commit attempt.") }
+}
+priv fn end_serial(mut db: Db, xid: u64, is_commit: bool) {
+    let .Some(i) = serial_at(db, xid) else { return }
+    if !is_commit { let _: Option<Serial> = try db.serials.remove(i) } else {
+        db.serials[i].ended = db.commits
+        // The others can become a pivot by this commit.
+        for n in 0..db.serials.len() { if n != i && db.serials[n].ended == 0 && is_pivot(db, n) { db.serials[n].is_doomed = true } }
+    }
+    let is_quiet = true
+    for s in db.serials { if s.ended == 0 { is_quiet = false } }
+    if is_quiet { db.serials = [] }
+}

@@ -1,0 +1,725 @@
+/// Queries and changes.
+namespace postgres
+
+/// A row of all tables of a query, and which version of each it is.
+priv struct Tuple { row: Vec<Datum>, ids: Vec<u64> }
+priv const NO_VERSION: u64 = 18_446_744_073_709_551_615
+
+fn query_rows(mut db: Db, mut x: Run, q: Query) -> Vec<Vec<Datum>> fails { Stop } {
+    ctes_run(mut db, mut x, q.ctes)?
+    x.frames.push(Frame { row: [], ids: [] })
+    let limit = count_of(mut db, mut x, q.limit, "LIMIT")?
+    let offset = count_of(mut db, mut x, q.offset, "OFFSET")? ?? 0
+    let _: Option<Frame> = try x.frames.pop()
+    match q.body {
+        .Core(c) => core_rows(mut db, mut x, q, c, limit, offset)?,
+        .Values(lists) => {
+            let out: Vec<Vec<Datum>> = []
+            x.frames.push(Frame { row: [], ids: [] })
+            for l in lists { let row: Vec<Datum> = []; for e in l { row.push(eval(mut db, mut x, e)?) }; out.push(row) }
+            let _: Option<Frame> = try x.frames.pop()
+            sorted(out, q.order, limit, offset)
+        }
+        .Set { op, all, sides } => {
+            let left = query_rows(mut db, mut x, sides[0])?
+            let right = query_rows(mut db, mut x, sides[1])?
+            let out: Vec<Vec<Datum>> = []
+            if op == .Union { out = left; for r in right { out.push(r.clone()) } } else {
+                // Each row on the right counts for one on the left.
+                for l in left {
+                    let found = right.find_index({ r => same_row(r, l) })
+                    if all { if found is .Some(i) { let _: Option<Vec<Datum>> = try right.remove(i) } }
+                    if (found is .Some(_)) == (op == .Intersect) { out.push(l.clone()) }
+                }
+            }
+            if !all { out = distinct_rows(out) }
+            sorted(out, q.order, limit, offset)
+        }
+    }
+}
+priv fn count_of(mut db: Db, mut x: Run, e: Option<Ex>, what: str) -> Option<u64> fails { Stop } {
+    let .Some(ex) = e else { return .None }
+    let .Int(n) = eval(mut db, mut x, ex)? else { return .None }
+    if n < 0 { fail oops(if what == "LIMIT" { "2201W" } else { "2201X" }, "${what} must not be negative") }
+    .Some(n.to_u64())
+}
+fn same_row(a: Vec<Datum>, b: Vec<Datum>) -> bool { for i in 0..a.len() { if !a[i].same(b[i]) { return false } }; true }
+priv fn distinct_rows(rows: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> {
+    let out: Vec<Vec<Datum>> = []
+    let seen: Map<str, u64> = Map.new()
+    for r in rows { let key = row_text(r); if !seen.contains(key) { seen.insert(key, 0); out.push(r.clone()) } }
+    out
+}
+/// A text that is the same for rows that are the same.
+priv fn row_text(r: Vec<Datum>) -> str {
+    let out = ""
+    for d in r {
+        match d {
+            .Null => out.push("n"), .Bool(b) => out.push(if b { "t" } else { "f" }), .Int(n) => out.push("${n}"), .Num(n) => { let s = n.to_text(); if n.scale > 0 { while s.ends_with("0") { s = s[0..s.len() - 1].clone() }; if s.ends_with(".") { s = s[0..s.len() - 1].clone() } }; out.push(if s == "-0" { "0" } else { s }) }
+            .Text(s) => out.push("${s.len()}:${s}"), .Span(s) => out.push("${s.length()}"), .List(items) => out.push("[${row_text(items)}]"), .Row { values, .. } => out.push("(${row_text(values)})"), _ => { let s = d.to_text(TEXT); out.push("${s.len()}:${s}") }
+        }
+        out.push("|")
+    }
+    out
+}
+
+fn compare_keys(a: Vec<Datum>, b: Vec<Datum>, order: [Sort]) -> Ordering {
+    for i in 0..order.len() {
+        let (l, r) = (a[i].is_null(), b[i].is_null())
+        if l && r { continue }
+        if l || r { return if l == order[i].nulls_first { .Less } else { .Greater } }
+        let o = a[i].compare(b[i])
+        if !(o is .Equal) { return if order[i].is_down { o.reverse() } else { o } }
+    }
+    .Equal
+}
+priv fn cut<T: std.Clone>(rows: Vec<T>, limit: Option<u64>, offset: u64) -> Vec<T> {
+    let from = std.num.min(offset, rows.len())
+    let to = match limit { .Some(n) => if n < rows.len() - from { from + n } else { rows.len() }, .None => rows.len() }
+    if from == 0 && to == rows.len() { return rows.clone() }
+    [rows[i].clone() for i in from..to]
+}
+priv fn sorted(rows: Vec<Vec<Datum>>, order: [Sort], limit: Option<u64>, offset: u64) -> Vec<Vec<Datum>> {
+    if order.is_empty() { return cut(rows, limit, offset) }
+    let places = [i for i in 0..rows.len()]
+    let keys = [[if o.it is .Item(n) { r[n].clone() } else { Datum.Null } for o in order] for r in rows]
+    places.sort_by { a, b => compare_keys(keys[a], keys[b], order).then(a.cmp(b)) }
+    cut([rows[i].clone() for i in places], limit, offset)
+}
+
+fn ctes_run(mut db: Db, mut x: Run, ctes: [CtePlan]) fails { Stop } {
+    for c in ctes {
+        if c.change.len() > 0 { let (rows, _) = action_rows(mut db, mut x, c.change[0])?; x.ctes.insert(c.id, rows); continue }
+        if !c.is_recursive { let rows = query_rows(mut db, mut x, c.query[0])?; x.ctes.insert(c.id, rows); continue }
+        let .Set { all, sides, .. } = c.query[0].body else { continue }
+        let rows = query_rows(mut db, mut x, sides[0])?
+        if !all { rows = distinct_rows(rows) }
+        let out = rows.clone()
+        for round in 0..100_000 {
+            if rows.is_empty() { break }
+            x.ctes.insert(c.id, rows)
+            rows = query_rows(mut db, mut x, sides[1])?
+            if !all { rows = [r.clone() for r in distinct_rows(rows) if out.find_index({ o => same_row(o, r) }) is .None] }
+            for r in rows { out.push(r.clone()) }
+        }
+        x.ctes.insert(c.id, out)
+    }
+}
+
+// The rows of `FROM`.
+
+priv fn nulls(n: u64) -> Vec<Datum> { Vec.filled<Datum>(n, .Null) }
+/// Whether the entry needs the row of those to its left.
+priv fn is_lateral(s: Source) -> bool {
+    match s {
+        .Query { query, .. } => !query.is_free, .Call { args, .. } => { for a in args { let n = needs_of(a); if n.low <= n.high || !n.is_plain { return true } }; false }
+        .Join { left, right, .. } => is_lateral(left) || is_lateral(right), _ => false,
+    }
+}
+priv fn pass(mut db: Db, mut x: Run, tests: [Ex]) -> bool fails { Stop } { for t in tests { if !(eval(mut db, mut x, t)? is .Bool(true)) { return false } }; true }
+
+/// The top frame is that of the query. Rows are as wide as all of its tables together.
+priv fn source_rows(mut db: Db, mut x: Run, s: Source, width: u64, leaves: u64) -> Vec<Tuple> fails { Stop } {
+    let top = x.frames.len() - 1
+    let out: Vec<Tuple> = []
+    match s {
+        .One => out.push(Tuple { row: nulls(width), ids: [] }),
+        .Table { oid, leaf, at, count, filters } => {
+            let t = opened(mut db, mut x, oid, ACCESS_SHARE)?
+            read_note(mut db, mut x, t, at, filters)?
+            let before = std.mem.replace(mut x.frames[top].row, [])
+            for v in 0..db.tables[t].versions.len() {
+                if !is_visible(db, x, db.tables[t].versions[v]) { continue }
+                let row = nulls(width)
+                put_version(db, t, v, at, count, mut row)
+                x.frames[top].row = row
+                if !pass(mut db, mut x, filters)? { continue }
+                let ids = Vec.filled<u64>(leaves, NO_VERSION)
+                ids[leaf] = v
+                out.push(Tuple { row: std.mem.replace(mut x.frames[top].row, []), ids })
+            }
+            x.frames[top].row = before
+        }
+        .Query { query, at, count } => for r in subrows(mut db, mut x, query)? { out.push(widened(r, at, count, width, leaves)) },
+        .Cte { id, at, count } => for r in x.ctes.get_cloned(id) ?? [] { out.push(widened(r, at, count, width, leaves)) },
+        .System { name, at, count } => for r in system_rows(db, x.xid, name) { out.push(widened(r, at, count, width, leaves)) },
+        .Call { name, args, types, at, count, has_count, out: columns } => {
+            let values: Vec<Datum> = []
+            for a in args { values.push(eval(mut db, mut x, a)?) }
+            let rows = set_rows(mut db, mut x, name, values, types, columns)?
+            for i in 0..rows.len() { let r = rows[i].clone(); if has_count { r.push(.Int(i.to_i64() + 1)) }; out.push(widened(r, at, count, width, leaves)) }
+        }
+        .Join { kind, left, right, on, right_from, right_to, leaf_from, leaf_to, .. } => {
+            let lefts = source_rows(mut db, mut x, left, width, leaves)?
+            let depends = is_lateral(right)
+            let rights: Vec<Tuple> = if depends { [] } else { source_rows(mut db, mut x, right, width, leaves)? }
+            let is_used = Vec.filled<bool>(rights.len(), false)
+            let before = std.mem.replace(mut x.frames[top].row, [])
+            for l in lefts {
+                if depends { x.frames[top].row = l.row.clone(); rights = source_rows(mut db, mut x, right, width, leaves)? }
+                let has_match = false
+                for i in 0..rights.len() {
+                    let row = l.row.clone()
+                    for c in right_from..right_to { row[c] = rights[i].row[c].clone() }
+                    x.frames[top].row = row
+                    if on is .Some(t) { if !(eval(mut db, mut x, t)? is .Bool(true)) { continue } }
+                    has_match = true
+                    if !depends { is_used[i] = true }
+                    let ids = l.ids.clone()
+                    for n in leaf_from..leaf_to { ids[n] = rights[i].ids[n] }
+                    out.push(Tuple { row: std.mem.replace(mut x.frames[top].row, []), ids })
+                }
+                if !has_match && (kind == .Left || kind == .Full) { out.push(l.clone()) }
+            }
+            if kind == .Right || kind == .Full { for i in 0..rights.len() { if !is_used[i] { out.push(rights[i].clone()) } } }
+            x.frames[top].row = before
+        }
+    }
+    out
+}
+priv fn widened(r: Vec<Datum>, at: u64, count: u64, width: u64, leaves: u64) -> Tuple {
+    let row = nulls(width)
+    for i in 0..std.num.min(count, r.len()) { row[at + i] = r[i].clone() }
+    Tuple { row, ids: Vec.filled<u64>(leaves, NO_VERSION) }
+}
+/// The place of a table, with a lock on it.
+fn opened(mut db: Db, mut x: Run, oid: u32, mode: u64) -> u64 fails { Stop } {
+    lock_table(mut db, mut x, oid, mode, false)?
+    let t = table_at(db, oid) ?? fail oops("42P01", "the relation does not exist any more")
+    if db.tables[t].is_dropped { fail oops("42P01", "relation \"${db.tables[t].name}\" does not exist") }
+    t
+}
+priv fn put_version(db: Db, table: u64, version: u64, at: u64, count: u64, mut row: Vec<Datum>) {
+    let values = db.tables[table].versions[version].values
+    for i in 0..count { row[at + i] = if i < values.len() { values[i].clone() } else { db.tables[table].columns[i].missing.clone() } }
+}
+fn full_row(db: Db, table: u64, version: u64) -> Vec<Datum> { let n = db.tables[table].columns.len(); let row = nulls(n); put_version(db, table, version, 0, n, mut row); row }
+
+/// SERIALIZABLE remembers what was read: rows with one key if there is an index for it, or else the table.
+priv fn read_note(mut db: Db, mut x: Run, t: u64, at: u64, filters: [Ex]) fails { Stop } {
+    if x.isolation != .Serializable { return }
+    let columns: Vec<u64> = []
+    let key: Vec<Datum> = []
+    for f in filters {
+        let .Compare { op, left, right } = f else { continue }
+        if op != .Eq { continue }
+        for (c, v) in [(left.clone(), right.clone()), (right.clone(), left.clone())] {
+            let .Col { up, at: n } = c else { continue }
+            if up != 0 || needs_of(v).low <= needs_of(v).high { continue }
+            columns.push(n - at)
+            key.push(eval(mut db, mut x, v)?)
+        }
+    }
+    for i in db.tables[t].indexes { if i.columns.len() > 0 && columns.contains(i.columns[0]) { note_read(mut db, x, Read { table: t, columns, key })?; return } }
+    note_read(mut db, x, Read { table: t, columns: [], key: [] })?
+}
+
+// SELECT.
+
+priv struct Made { out: Vec<Datum>, keys: Vec<Datum>, from: u64 }
+
+priv fn core_rows(mut db: Db, mut x: Run, q: Query, c: CorePlan, limit: Option<u64>, offset: u64) -> Vec<Vec<Datum>> fails { Stop } {
+    x.frames.push(Frame { row: nulls(c.width), ids: [] })
+    let top = x.frames.len() - 1
+    let tuples = source_rows(mut db, mut x, c.source.clone() ?? .One, c.width, c.leaves)?
+    if c.where is .Some(w) {
+        let kept: Vec<Tuple> = []
+        for t in move tuples { x.frames[top].row = t.row; if eval(mut db, mut x, w)? is .Bool(true) { kept.push(Tuple { row: std.mem.replace(mut x.frames[top].row, []), ids: t.ids }) } }
+        tuples = kept
+    }
+    let aggs: Vec<Vec<Datum>> = []
+    if c.is_grouped {
+        let (firsts, results) = grouped(mut db, mut x, c, tuples)?
+        tuples = firsts
+        aggs = results
+        if c.having is .Some(h) {
+            let (kept, kept_aggs): (Vec<Tuple>, Vec<Vec<Datum>>) = ([], [])
+            for i in 0..tuples.len() { x.frames[top].row = tuples[i].row.clone(); x.frames[top].aggs = aggs[i].clone(); if eval(mut db, mut x, h)? is .Bool(true) { kept.push(tuples[i].clone()); kept_aggs.push(aggs[i].clone()) } }
+            tuples = kept
+            aggs = kept_aggs
+        }
+    }
+    let wins = windows(mut db, mut x, c, tuples, aggs)?
+    let made: Vec<Made> = []
+    // Without an order, and with rows to lock, not all of them are needed.
+    let most: u64 = if q.order.is_empty() && !c.distinct && c.distinct_on.is_empty() && c.sets.is_empty() { match limit { .Some(n) => if q.locks.is_empty() { std.u64.saturating_add(n, offset) } else { std.u64.MAX }, .None => std.u64.MAX } } else { std.u64.MAX }
+    for i in 0..tuples.len() {
+        if made.len() >= most { break }
+        x.frames[top].row = tuples[i].row.clone()
+        if i < aggs.len() { x.frames[top].aggs = aggs[i].clone() }
+        if i < wins.len() { x.frames[top].wins = wins[i].clone() }
+        if q.locks.is_empty() { for m in items_made(mut db, mut x, q, c, i)? { made.push(m.clone()) } } else { made.push(Made { out: [], keys: sort_keys(mut db, mut x, q, c, .None)?, from: i }) }
+    }
+    if c.distinct {
+        let seen: Map<str, u64> = Map.new()
+        made = [m.clone() for m in made if { let key = row_text(m.out); let is_new = !seen.contains(key); if is_new { seen.insert(key, 0) }; is_new }]
+    }
+    if !q.order.is_empty() { made.sort_by { a, b => compare_keys(a.keys, b.keys, q.order).then(a.from.cmp(b.from)) } }
+    if !c.distinct_on.is_empty() {
+        let seen: Map<str, u64> = Map.new()
+        let kept: Vec<Made> = []
+        for m in made {
+            x.frames[top].row = tuples[m.from].row.clone()
+            if m.from < aggs.len() { x.frames[top].aggs = aggs[m.from].clone() }
+            let key: Vec<Datum> = []
+            for e in c.distinct_on { key.push(eval(mut db, mut x, e)?) }
+            let text = row_text(key)
+            if !seen.contains(text) { seen.insert(text, 0); kept.push(m.clone()) }
+        }
+        made = kept
+    }
+    let out: Vec<Vec<Datum>> = []
+    if q.locks.is_empty() { for m in cut(made, limit, offset) { out.push(m.out.clone()) } } else {
+        // Only the rows that the query returns get a lock, one after the other in their order.
+        let skipped: u64 = 0
+        for m in made {
+            if limit is .Some(n) { if out.len() >= n { break } }
+            let t = tuples[m.from].clone()
+            if !lock_tuple(mut db, mut x, q.locks, c, mut t)? { continue }
+            if skipped < offset { skipped += 1; continue }
+            x.frames[top].row = t.row
+            for r in items_made(mut db, mut x, q, c, m.from)? { out.push(r.out.clone()) }
+        }
+    }
+    let _: Option<Frame> = try x.frames.pop()
+    out
+}
+priv fn sort_keys(mut db: Db, mut x: Run, q: Query, c: CorePlan, out: Option<Vec<Datum>>) -> Vec<Datum> fails { Stop } {
+    let keys: Vec<Datum> = []
+    for o in q.order { keys.push(match o.it { .Item(n) => if out is .Some(row) { row[n].clone() } else { eval(mut db, mut x, c.items[n])? }, .It(e) => eval(mut db, mut x, e)? }) }
+    keys
+}
+/// The row of results, or more if one of them is a set.
+priv fn items_made(mut db: Db, mut x: Run, q: Query, c: CorePlan, from: u64) -> Vec<Made> fails { Stop } {
+    let out: Vec<Datum> = []
+    if c.sets.is_empty() {
+        for e in c.items { out.push(eval(mut db, mut x, e)?) }
+        let keys = sort_keys(mut db, mut x, q, c, .Some(out.clone()))?
+        return [Made { out, keys, from }]
+    }
+    let sets: Vec<Vec<Datum>> = []
+    let most: u64 = 0
+    for i in 0..c.items.len() {
+        if c.sets.contains(i) {
+            let .Call { name, args, types, .. } = c.items[i] else { continue }
+            let values: Vec<Datum> = []
+            for a in args { values.push(eval(mut db, mut x, a)?) }
+            let rows = [r[0].clone() for r in set_rows(mut db, mut x, name, values, types, [q.out[i].clone()])?]
+            most = std.num.max(most, rows.len())
+            sets.push(rows)
+            out.push(.Null)
+        } else { sets.push([]); out.push(eval(mut db, mut x, c.items[i])?) }
+    }
+    let all: Vec<Made> = []
+    for n in 0..most {
+        let row = out.clone()
+        for i in c.sets { row[i] = if n < sets[i].len() { sets[i][n].clone() } else { .Null } }
+        let keys = sort_keys(mut db, mut x, q, c, .Some(row.clone()))?
+        all.push(Made { out: row, keys, from })
+    }
+    all
+}
+
+/// Locks the rows of a tuple. If one has changed in between, the conditions are checked again, as READ COMMITTED does it.
+priv fn lock_tuple(mut db: Db, mut x: Run, locks: [LockPlan], c: CorePlan, mut t: Tuple) -> bool fails { Stop } {
+    let is_changed = false
+    for l in locks {
+        let version = t.ids[l.leaf]
+        if version == NO_VERSION { continue }
+        let table = table_at(db, l.table) ?? continue
+        let now = lock_row(mut db, mut x, table, version, l.strength, l.on_lock)? ?? return false
+        if now == version { continue }
+        is_changed = true
+        t.ids[l.leaf] = now
+        refresh(db, c.source ?? .One, l.leaf, table, now, mut t.row)
+    }
+    if !is_changed { return true }
+    let top = x.frames.len() - 1
+    x.frames[top].row = t.row.clone()
+    if c.where is .Some(w) { return eval(mut db, mut x, w)? is .Bool(true) }
+    true
+}
+priv fn refresh(db: Db, s: Source, leaf: u64, table: u64, version: u64, mut row: Vec<Datum>) {
+    match s { .Table { leaf: n, at, count, .. } => if n == leaf { put_version(db, table, version, at, count, mut row) }, .Join { left, right, .. } => { refresh(db, left, leaf, table, version, mut row); refresh(db, right, leaf, table, version, mut row) }, _ => {} }
+}
+
+// Groups.
+
+priv fn grouped(mut db: Db, mut x: Run, c: CorePlan, tuples: Vec<Tuple>) -> (Vec<Tuple>, Vec<Vec<Datum>>) fails { Stop } {
+    let top = x.frames.len() - 1
+    let places: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    if c.group.is_empty() { groups.push([i for i in 0..tuples.len()]) } else {
+        for i in 0..tuples.len() {
+            x.frames[top].row = tuples[i].row.clone()
+            let key: Vec<Datum> = []
+            for g in c.group { key.push(eval(mut db, mut x, g)?) }
+            let text = row_text(key)
+            match places.get_cloned(text) { .Some(p) => groups[p].push(i), .None => { places.insert(text, groups.len()); groups.push([i]) } }
+        }
+    }
+    let firsts: Vec<Tuple> = []
+    let results: Vec<Vec<Datum>> = []
+    for g in groups {
+        let aggs: Vec<Datum> = []
+        for a in c.aggs { aggs.push(aggregate_of(mut db, mut x, a, tuples, g)?) }
+        firsts.push(if g.is_empty() { Tuple { row: nulls(c.width), ids: [] } } else { tuples[g[0]].clone() })
+        results.push(aggs)
+    }
+    (firsts, results)
+}
+
+priv fn aggregate_of(mut db: Db, mut x: Run, a: Agg, tuples: Vec<Tuple>, places: Vec<u64>) -> Datum fails { Stop } {
+    let top = x.frames.len() - 1
+    let rows: Vec<Made> = []
+    for p in places {
+        x.frames[top].row = tuples[p].row.clone()
+        if a.filter is .Some(f) { if !(eval(mut db, mut x, f)? is .Bool(true)) { continue } }
+        let args: Vec<Datum> = []
+        for e in a.args { args.push(eval(mut db, mut x, e)?) }
+        let keys: Vec<Datum> = []
+        for o in a.order { if o.it is .It(e) { keys.push(eval(mut db, mut x, e)?) } }
+        rows.push(Made { out: args, keys, from: p })
+    }
+    if !a.order.is_empty() { rows.sort_by { l, r => compare_keys(l.keys, r.keys, a.order).then(l.from.cmp(r.from)) } }
+    let values = [r.out.clone() for r in rows]
+    if a.is_distinct { values = distinct_rows(values); if a.order.is_empty() { values.sort_by { l, r => l[0].compare(r[0]) } } }
+    folded(db, a, values)?
+}
+
+/// An aggregate over these arguments.
+priv fn folded(db: Db, a: Agg, rows: Vec<Vec<Datum>>) -> Datum fails { Stop } {
+    if a.name == "count" { let n: i64 = 0; for r in rows { if r.is_empty() || !r[0].is_null() { n += 1 } }; return .Int(n) }
+    if a.name == "array_agg" { return if rows.is_empty() { .Null } else { .List([r[0].clone() for r in rows]) } }
+    if a.name == "json_agg" || a.name == "jsonb_agg" {
+        if rows.is_empty() { return .Null }
+        if a.name == "jsonb_agg" { return .Json(.List([to_js(db, r[0], a.types[0]) for r in rows])) }
+        // `json` keeps the texts as they are.
+        return .Text("[${std.text.join([to_json_text(db, r[0], a.types[0]) for r in rows], ", ")}]")
+    }
+    if a.name == "json_object_agg" || a.name == "jsonb_object_agg" {
+        if rows.is_empty() { return .Null }
+        if a.name == "json_object_agg" { return .Text("{ ${std.text.join(["${json_text(show_value(db, r[0], a.types[0]))} : ${to_json_text(db, r[1], a.types[1])}" for r in rows], ", ")} }") }
+        return .Json(object_of([Member { key: show_value(db, r[0], a.types[0]), value: to_js(db, r[1], a.types[1]) } for r in rows]))
+    }
+    let values = [r[0].clone() for r in rows if !r[0].is_null()]
+    if values.is_empty() { return .Null }
+    match a.name {
+        "min" | "max" => { let best = values[0].clone(); for v in values { let o = v.compare(best); if (a.name == "min" && o is .Less) || (a.name == "max" && o is .Greater) { best = v.clone() } }; best }
+        "bool_and" | "every" => { for v in values { if v is .Bool(false) { return .Bool(false) } }; .Bool(true) }
+        "bool_or" => { for v in values { if v is .Bool(true) { return .Bool(true) } }; .Bool(false) }
+        "bit_and" | "bit_or" => { let n: i64 = if a.name == "bit_and" { -1 } else { 0 }; for v in values { if v is .Int(m) { n = if a.name == "bit_and" { n & m } else { n | m } } }; .Int(n) }
+        "string_agg" => { let out = ""; let is_first = true; for r in rows { if r[0].is_null() { continue }; if !is_first && !r[1].is_null() { out.push(r[1].to_text(TEXT)) }; is_first = false; out.push(r[0].to_text(TEXT)) }; .Text(out) }
+        "sum" | "avg" => {
+            if values[0] is .Float(_) { let s: f64 = 0.0; for v in values { if v is .Float(f) { s += f } }; return .Float(if a.name == "avg" { s / values.len().to_f64() } else { s }) }
+            if values[0] is .Span(_) { let s = Span { months: 0, days: 0, us: 0 }; for v in values { if v is .Span(i) { s = s.add(i) } }; return .Span(if a.name == "avg" { s.times(1.0 / values.len().to_f64()) } else { s }) }
+            let s = Num.from_i64(0)
+            for v in values { s = match v { .Int(n) => s.add(Num.from_i64(n)), .Num(n) => s.add(n), _ => s } }
+            if a.name == "avg" { return .Num(s.div(Num.from_i64(values.len().to_i64()))) }
+            if a.ty == INT8 { .Int(s.to_i64() ?? fail oops("22003", "bigint out of range")) } else { .Num(s) }
+        }
+        _ => {
+            // Variance and deviation.
+            let is_all = a.name.ends_with("_pop")
+            let n = values.len().to_i64()
+            if n == 1 && !is_all { return .Null }
+            if values[0] is .Float(_) {
+                let (s, sq): (f64, f64) = (0.0, 0.0)
+                for v in values { if v is .Float(f) { s += f } }
+                let mean = s / n.to_f64()
+                for v in values { if v is .Float(f) { sq += (f - mean) * (f - mean) } }
+                let variance = sq / (if is_all { n } else { n - 1 }).to_f64()
+                return .Float(if a.name.starts_with("std") { std.f64.sqrt(variance) } else { variance })
+            }
+            let (s, sq) = (Num.from_i64(0), Num.from_i64(0))
+            for v in values { let m = match v { .Int(i) => Num.from_i64(i), .Num(i) => i.clone(), _ => Num.nan() }; s = s.add(m); sq = sq.add(m.mul(m)) }
+            let top = sq.mul(Num.from_i64(n)).sub(s.mul(s))
+            let variance = top.div(Num.from_i64(n * (if is_all { n } else { n - 1 })))
+            .Num(if a.name.starts_with("std") { variance.sqrt() } else { variance })
+        }
+    }
+}
+
+// Windows.
+
+priv fn windows(mut db: Db, mut x: Run, c: CorePlan, tuples: Vec<Tuple>, aggs: Vec<Vec<Datum>>) -> Vec<Vec<Datum>> fails { Stop } {
+    let out: Vec<Vec<Datum>> = []
+    if c.wins.is_empty() { return out }
+    let top = x.frames.len() - 1
+    out = [nulls(c.wins.len()) for _ in tuples]
+    for w in 0..c.wins.len() {
+        let win = c.wins[w]
+        let rows: Vec<(str, Made)> = []
+        for i in 0..tuples.len() {
+            x.frames[top].row = tuples[i].row.clone()
+            if i < aggs.len() { x.frames[top].aggs = aggs[i].clone() }
+            let part: Vec<Datum> = []
+            for e in win.partition { part.push(eval(mut db, mut x, e)?) }
+            let keys: Vec<Datum> = []
+            for o in win.order { if o.it is .It(e) { keys.push(eval(mut db, mut x, e)?) } }
+            let args: Vec<Datum> = []
+            for e in win.it.args { args.push(eval(mut db, mut x, e)?) }
+            rows.push((row_text(part), Made { out: args, keys, from: i }))
+        }
+        rows.sort_by { a, b => a.0.cmp(b.0).then(compare_keys(a.1.keys, b.1.keys, win.order)).then(a.1.from.cmp(b.1.from)) }
+        let from: u64 = 0
+        while from < rows.len() {
+            let to = from
+            while to < rows.len() && rows[to].0 == rows[from].0 { to += 1 }
+            let part = [r.1.clone() for r in rows[from..to]]
+            let results = window_values(db, win, part)?
+            for i in 0..part.len() { out[part[i].from][w] = results[i].clone() }
+            from = to
+        }
+    }
+    out
+}
+priv fn window_values(db: Db, w: Win, part: Vec<Made>) -> Vec<Datum> fails { Stop } {
+    let n = part.len()
+    let out: Vec<Datum> = []
+    let rank: i64 = 0
+    let dense: i64 = 0
+    for i in 0..n {
+        // The last row that is equal to this one in the order.
+        let is_peer = i > 0 && compare_keys(part[i].keys, part[i - 1].keys, w.order) is .Equal
+        if !is_peer { rank = i.to_i64() + 1; dense += 1 }
+        let end = i + 1
+        if w.frame == .Whole { end = n } else if w.frame == .Usual { while end < n && compare_keys(part[i].keys, part[end].keys, w.order) is .Equal { end += 1 } }
+        let args = part[i].out
+        out.push(match w.it.name {
+            "row_number" => .Int(i.to_i64() + 1), "rank" => .Int(rank), "dense_rank" => .Int(dense),
+            "percent_rank" => .Float(if n == 1 { 0.0 } else { (rank - 1).to_f64() / (n - 1).to_f64() }), "cume_dist" => .Float(end.to_f64() / n.to_f64()),
+            "ntile" => { let .Int(k) = args[0] else { fail oops("22014", "argument of ntile must be greater than zero") }; let size = n.to_i64() / k; let more = n.to_i64() % k; let at = i.to_i64(); .Int(if at < more * (size + 1) { at / (size + 1) + 1 } else { (at - more * (size + 1)) / std.num.max(size, 1) + more + 1 }) }
+            "lag" | "lead" => {
+                let by: i64 = if args.len() > 1 { if args[1] is .Int(b) { b } else { 1 } } else { 1 }
+                let at = if w.it.name == "lag" { i.to_i64() - by } else { i.to_i64() + by }
+                if at >= 0 && at < n.to_i64() { part[at.to_u64()].out[0].clone() } else if args.len() > 2 { args[2].clone() } else { .Null }
+            }
+            "first_value" => part[0].out[0].clone(), "last_value" => part[end - 1].out[0].clone(),
+            "nth_value" => if args[1] is .Int(k) { if k >= 1 && k.to_u64() <= end { part[k.to_u64() - 1].out[0].clone() } else { .Null } } else { .Null },
+            _ => folded(db, w.it, [p.out.clone() for p in part[0..end]])?,
+        })
+    }
+    out
+}
+
+// INSERT, UPDATE and DELETE.
+
+/// The rows of `RETURNING`, and how many rows the statement changed.
+fn action_rows(mut db: Db, mut x: Run, a: Action) -> (Vec<Vec<Datum>>, u64) fails { Stop } {
+    let out: Vec<Vec<Datum>> = []
+    let count: u64 = 0
+    match a {
+        .Insert { ctes, table, rows, source, targets, conflict, rules, returning, .. } => {
+            ctes_run(mut db, mut x, ctes)?
+            let t = opened(mut db, mut x, table, ROW_EXCLUSIVE)?
+            let inputs: Vec<Vec<Datum>> = if source.is_empty() { [[] for _ in rows] } else { query_rows(mut db, mut x, source[0])? }
+            for i in 0..inputs.len() {
+                x.frames.push(Frame { row: inputs[i].clone(), ids: [] })
+                let values: Vec<Datum> = []
+                for e in if source.is_empty() { rows[i].clone() } else { targets.clone() } { values.push(eval(mut db, mut x, e)?) }
+                let _: Option<Frame> = try x.frames.pop()
+                follow_rules(mut db, mut x, t, rules, mut values)?
+                let made: Option<Vec<Datum>> = match conflict { .Some(c) => insert_or(mut db, mut x, t, c, rules, values)?, .None => { insert_row(mut db, mut x, t, values)?; .Some(values) } }
+                if made is .Some(row) { count += 1; if !returning.is_empty() { out.push(items_for(mut db, mut x, returning, row)?) } }
+            }
+        }
+        .Change { ctes, table, source, width, leaves, where, set, rules, returning, .. } => {
+            ctes_run(mut db, mut x, ctes)?
+            let t = opened(mut db, mut x, table, ROW_EXCLUSIVE)?
+            x.frames.push(Frame { row: nulls(width), ids: [] })
+            let top = x.frames.len() - 1
+            let tuples = source_rows(mut db, mut x, source, width, leaves)?
+            let targets: Vec<Tuple> = []
+            for p in tuples { x.frames[top].row = p.row.clone(); if where is .Some(w) { if !(eval(mut db, mut x, w)? is .Bool(true)) { continue } }; targets.push(p.clone()) }
+            let done: Set<u64> = Set.new()
+            for p in targets {
+                let version = p.ids[0]
+                // A row that joins with more than one changes once.
+                if !done.insert(db.tables[t].versions[version].row) { continue }
+                let columns = match set { .Some(s) => [c.0 for c in s], .None => [] }
+                let strength: Strength = if set is .None || is_key(db.tables[t], columns) { .Update } else { .NoKeyUpdate }
+                let row = p.row.clone()
+                let now = lock_row(mut db, mut x, t, version, strength, .Wait)? ?? continue
+                if now != version {
+                    refresh(db, source, 0, t, now, mut row)
+                    x.frames[top].row = row.clone()
+                    if where is .Some(w) { if !(eval(mut db, mut x, w)? is .Bool(true)) { continue } }
+                }
+                x.frames[top].row = row.clone()
+                if set is .Some(s) {
+                    let before = full_row(db, t, now)
+                    let values = before.clone()
+                    for (c, e) in s { values[c] = eval(mut db, mut x, e)? }
+                    follow_rules(mut db, mut x, t, rules, mut values)?
+                    update_row(mut db, mut x, t, now, before, values)?
+                    for c in 0..values.len() { row[c] = values[c].clone() }
+                } else { delete_row(mut db, mut x, t, now)? }
+                count += 1
+                if !returning.is_empty() { x.frames[top].row = row; let made: Vec<Datum> = []; for e in returning { made.push(eval(mut db, mut x, e)?) }; out.push(made) }
+            }
+            let _: Option<Frame> = try x.frames.pop()
+        }
+    }
+    (out, count)
+}
+priv fn items_for(mut db: Db, mut x: Run, items: [Ex], row: Vec<Datum>) -> Vec<Datum> fails { Stop } {
+    x.frames.push(Frame { row: row.clone(), ids: [] })
+    let out: Vec<Datum> = []
+    for e in items { out.push(eval(mut db, mut x, e)?) }
+    let _: Option<Frame> = try x.frames.pop()
+    out
+}
+/// Whether a change of these columns can take away a key that other tables point to.
+priv fn is_key(t: Table, columns: [u64]) -> bool { for i in t.indexes { if i.is_unique && i.where is .None && !i.columns.contains(NO_COLUMN) { for c in columns { if i.columns.contains(c) { return true } } } }; false }
+
+/// Generated columns, NOT NULL and CHECK.
+priv fn follow_rules(mut db: Db, mut x: Run, t: u64, rules: Rules, mut values: Vec<Datum>) fails { Stop } {
+    x.frames.push(Frame { row: values.clone(), ids: [] })
+    let top = x.frames.len() - 1
+    for (c, e) in rules.generated { values[c] = eval(mut db, mut x, e)?; x.frames[top].row = values.clone() }
+    for c in rules.required { if values[c].is_null() {
+        let table = db.tables[t]
+        fail .Error(Oops { code: "23502", message: "null value in column \"${table.columns[c].name}\" of relation \"${table.name}\" violates not-null constraint", detail: "Failing row contains ${shown_row(db, table, values)}.", table: table.name.clone(), column: table.columns[c].name.clone() })
+    } }
+    for (name, e) in rules.checks { if eval(mut db, mut x, e)? is .Bool(false) {
+        let table = db.tables[t]
+        fail .Error(Oops { code: "23514", message: "new row for relation \"${table.name}\" violates check constraint \"${name}\"", detail: "Failing row contains ${shown_row(db, table, values)}.", table: table.name.clone(), constraint: name.clone() })
+    } }
+    let _: Option<Frame> = try x.frames.pop()
+}
+priv fn shown_row(db: Db, t: Table, values: Vec<Datum>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..values.len() { if t.columns[i].is_dropped { continue }; let s = if values[i].is_null() { "null" } else { show_value(db, values[i], t.columns[i].ty) }; parts.push(if s.len() > 64 { "${first_chars(s, 64)}..." } else { s }) }
+    "(${std.text.join(parts, ", ")})"
+}
+
+priv fn insert_row(mut db: Db, mut x: Run, t: u64, values: Vec<Datum>) fails { Stop } {
+    let _ = store(mut db, mut x, t, values, 0, .None)?
+    for f in 0..db.tables[t].foreigns.len() { x.later.push(.Child { table: t, foreign: f, values: values.clone() }) }
+}
+priv fn update_row(mut db: Db, mut x: Run, t: u64, version: u64, before: Vec<Datum>, values: Vec<Datum>) fails { Stop } {
+    let row = db.tables[t].versions[version].row
+    end_version(mut db, mut x, t, version)
+    let _ = store(mut db, mut x, t, values, row, .Some(version))?
+    for f in 0..db.tables[t].foreigns.len() {
+        let is_changed = false
+        for c in db.tables[t].foreigns[f].columns { if !before[c].same(values[c]) || before[c].is_null() != values[c].is_null() { is_changed = true } }
+        if is_changed { x.later.push(.Child { table: t, foreign: f, values: values.clone() }) }
+    }
+    if is_referenced(db, t) { x.later.push(.Parent { table: t, before: before.clone(), after: .Some(values.clone()) }) }
+}
+priv fn delete_row(mut db: Db, mut x: Run, t: u64, version: u64) fails { Stop } {
+    let before = full_row(db, t, version)
+    end_version(mut db, mut x, t, version)
+    if is_referenced(db, t) { x.later.push(.Parent { table: t, before, after: .None }) }
+}
+priv fn is_referenced(db: Db, t: u64) -> bool { for c in db.tables { if !c.is_dropped { for f in c.foreigns { if f.table == db.tables[t].oid { return true } } } }; false }
+
+/// `ON CONFLICT`: the row that is in the table after it, or `.None` if nothing happened.
+priv fn insert_or(mut db: Db, mut x: Run, t: u64, c: ConflictPlan, rules: Rules, values: Vec<Datum>) -> Option<Vec<Datum>> fails { Stop } {
+    let found: Option<u64> = .None
+    if x.replayed() is .Some(e) { found = if e is .Version(v) { v } else { .None } } else {
+        for i in c.indexes { let index = db.tables[t].indexes[i].clone(); found = find_conflict(mut db, mut x, t, index, values)?; if found is .Some(_) { break } }
+        x.record(.Version(found))
+    }
+    let .Some(version) = found else { insert_row(mut db, mut x, t, values)?; return .Some(values.clone()) }
+    let v = db.tables[t].versions[version].clone()
+    if x.isolation != .ReadCommitted && !is_visible(db, x, v) && v.xmin != x.xid { fail oops("40001", "could not serialize access due to concurrent update") }
+    let .Some(set) = c.set else { return .None }
+    if v.xmin == x.xid && v.cmin == x.command { fail .Error(Oops { code: "21000", message: "ON CONFLICT DO UPDATE command cannot affect row a second time", hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values." }) }
+    let columns = [s.0 for s in set]
+    let now = lock_row(mut db, mut x, t, version, if is_key(db.tables[t], columns) { .Update } else { .NoKeyUpdate }, .Wait)? ?? return .None
+    let before = full_row(db, t, now)
+    let both = before.clone()
+    for d in values { both.push(d.clone()) }
+    x.frames.push(Frame { row: both, ids: [] })
+    let is_wanted = match c.where { .Some(w) => eval(mut db, mut x, w)? is .Bool(true), .None => true }
+    let after = before.clone()
+    if is_wanted { for (n, e) in set { after[n] = eval(mut db, mut x, e)? } }
+    let _: Option<Frame> = try x.frames.pop()
+    if !is_wanted { return .None }
+    follow_rules(mut db, mut x, t, rules, mut after)?
+    update_row(mut db, mut x, t, now, before, after)?
+    .Some(after)
+}
+
+// Foreign keys.
+
+/// The live versions with these values in these columns, as they are now and not as the snapshot has them.
+priv fn live_with(mut db: Db, mut x: Run, t: u64, columns: [u64], key: Vec<Datum>) -> Vec<u64> {
+    if x.replayed() is .Some(e) { return if e is .Versions(v) { v } else { [] } }
+    let out: Vec<u64> = []
+    for i in 0..db.tables[t].versions.len() {
+        let v = db.tables[t].versions[i]
+        if v.is_dead || (v.xmin != x.xid && !is_committed(db, v.xmin)) || (v.xmax != 0 && (v.xmax == x.xid || is_committed(db, v.xmax))) { continue }
+        let is_same = true
+        for n in 0..key.len() { if columns[n] >= v.values.len() || v.values[columns[n]].is_null() || !v.values[columns[n]].same(key[n]) { is_same = false; break } }
+        if is_same { out.push(i) }
+    }
+    x.record(.Versions(out.clone()))
+    out
+}
+priv fn key_text(db: Db, t: Table, columns: [u64], key: Vec<Datum>) -> str {
+    "(${std.text.join([t.columns[c].name.clone() for c in columns], ", ")})=(${std.text.join([show_value(db, key[i], t.columns[columns[i]].ty) for i in 0..key.len()], ", ")})"
+}
+
+/// Runs the checks that wait in `x.later`. Those of deferred constraints go to the transaction, unless this is its end.
+fn check_later(mut db: Db, mut x: Run, is_end: bool) fails { Stop } {
+    let i: u64 = 0
+    while i < x.later.len() {
+        let next = x.later[i].clone()
+        i += 1
+        match next {
+            .Child { table, foreign, values } => {
+                let f = db.tables[table].foreigns[foreign].clone()
+                if f.is_deferred && !is_end { db.sessions[x.session].xact.deferred.push(.Child { table, foreign, values }); continue }
+                check_child(mut db, mut x, table, f, values)?
+            }
+            .Parent { table, before, after } => check_parent(mut db, mut x, table, before, after, is_end)?,
+        }
+    }
+    x.later = []
+}
+priv fn check_child(mut db: Db, mut x: Run, t: u64, f: Foreign, values: Vec<Datum>) fails { Stop } {
+    let key = [values[c].clone() for c in f.columns]
+    for k in key { if k.is_null() { return } }
+    let p = table_at(db, f.table) ?? return
+    // A row that this transaction itself has changed again since then, or deleted, needs no parent.
+    if live_with(mut db, mut x, t, f.columns, key).is_empty() { return }
+    for v in live_with(mut db, mut x, p, f.others, key) { if lock_row(mut db, mut x, p, v, .KeyShare, .Wait)? is .Some(now) { let row = full_row(db, p, now); let is_same = true; for i in 0..key.len() { if !row[f.others[i]].same(key[i]) { is_same = false } }; if is_same { return } } }
+    let child = db.tables[t]
+    fail .Error(Oops { code: "23503", message: "insert or update on table \"${child.name}\" violates foreign key constraint \"${f.name}\"", detail: "Key ${key_text(db, child, f.columns, key)} is not present in table \"${db.tables[p].name}\".", table: child.name.clone(), constraint: f.name.clone() })
+}
+priv fn check_parent(mut db: Db, mut x: Run, t: u64, before: Vec<Datum>, after: Option<Vec<Datum>>, is_end: bool) fails { Stop } {
+    for c in 0..db.tables.len() {
+        if db.tables[c].is_dropped { continue }
+        for n in 0..db.tables[c].foreigns.len() {
+            let f = db.tables[c].foreigns[n].clone()
+            if f.table != db.tables[t].oid { continue }
+            let key = [before[k].clone() for k in f.others]
+            if after is .Some(a) { let is_same = true; for i in 0..key.len() { if !key[i].same(a[f.others[i]]) { is_same = false } }; if is_same { continue } }
+            // Another row can have the key by now.
+            if !live_with(mut db, mut x, t, f.others, key).is_empty() { continue }
+            let how = if after is .None { f.on_delete } else { f.on_update }
+            let children = live_with(mut db, mut x, c, f.columns, key)
+            if children.is_empty() { continue }
+            if how == .Nothing || how == .Restrict {
+                if f.is_deferred && !is_end && how == .Nothing { db.sessions[x.session].xact.deferred.push(.Parent { table: t, before: before.clone(), after: after.clone() }); continue }
+                fail .Error(Oops { code: "23503", message: "update or delete on table \"${db.tables[t].name}\" violates foreign key constraint \"${f.name}\" on table \"${db.tables[c].name}\"", detail: "Key ${key_text(db, db.tables[t], f.others, key)} is still referenced from table \"${db.tables[c].name}\".", table: db.tables[c].name.clone(), constraint: f.name.clone() })
+            }
+            for v in children {
+                let now = lock_row(mut db, mut x, c, v, if how == .Cascade && after is .None { .Update } else { .NoKeyUpdate }, .Wait)? ?? continue
+                if how == .Cascade && after is .None { delete_row(mut db, mut x, c, now)?; continue }
+                let old = full_row(db, c, now)
+                let values = old.clone()
+                for i in 0..f.columns.len() {
+                    values[f.columns[i]] = match how { .SetNull => .Null, .Cascade => match after { .Some(a) => a[f.others[i]].clone(), .None => .Null }, _ => { let e = db.tables[c].columns[f.columns[i]].default.clone() ?? .Const(.Null); eval(mut db, mut x, e)? } }
+                }
+                let rules = rules_of(db.tables[c])
+                follow_rules(mut db, mut x, c, rules, mut values)?
+                update_row(mut db, mut x, c, now, old, values)?
+            }
+        }
+    }
+}

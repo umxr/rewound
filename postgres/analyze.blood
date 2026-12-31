@@ -1,0 +1,1299 @@
+/// From the tree to a plan: whose column is it, what type does it have, which operator is it.
+namespace postgres
+
+/// An expression and its type. `UNKNOWN` is a text or a parameter that takes the type that its place asks for.
+pub struct Typed { ex: Ex, ty: u32, mod: i64 = -1 }
+
+priv struct Var { table: str, name: str, ty: u32, mod: i64, at: u64, oid: u32, column: u64, is_hidden: bool }
+/// The columns that one query sees. A query in its `FROM` sees them only if it is `LATERAL`.
+priv struct Scope { vars: Vec<Var>, is_closed: bool, aggs: Vec<Agg>, wins: Vec<Win>, windows: Vec<(str, Window)>, takes_aggs: bool, is_in_agg: bool }
+priv struct CteInfo { name: str, id: u64, out: Vec<Out>, is_free: bool }
+
+pub struct Ana {
+    xid: u64,
+    /// The types of `$1`, `$2` and so on, 0 for those that are not known yet.
+    params: Vec<u32>,
+    priv scopes: Vec<Scope> = [],
+    priv ctes: Vec<CteInfo> = [],
+    priv last_id: u64 = 0,
+    /// The outermost scope that an expression has used until now.
+    priv reach: u64 = 1_000_000,
+    /// For `VALUES` in an `INSERT`.
+    priv allows_default: bool = false,
+    /// Where an aggregate must not be, such as WHERE.
+    priv place: str = "",
+}
+fn Ana.new(xid: u64, params: Vec<u32>) -> Ana { Ana { xid, params: params.clone() } }
+
+priv fn at_error(code: str, move message: str, at: u64) -> Stop { .Error(Oops { code: code.clone(), message, at: if at == 0 { 0 } else { at + 1 } }) }
+priv fn new_scope() -> Scope { Scope { vars: [], is_closed: false, aggs: [], wins: [], windows: [], takes_aggs: false, is_in_agg: false } }
+priv fn next_id(mut a: Ana) -> u64 { a.last_id += 1; a.last_id }
+
+// Types.
+
+/// The numbers from the smallest to the widest.
+priv fn number_rank(ty: u32) -> u64 { match ty { INT2 => 1, INT4 => 2, INT8 => 3, NUMERIC => 4, FLOAT4 => 5, FLOAT8 => 6, _ => 0 } }
+priv fn moment_rank(ty: u32) -> u64 { match ty { DATE => 1, TIMESTAMP => 2, TIMESTAMPTZ => 3, _ => 0 } }
+
+@derive(Eq, Copy, Ord)
+pub enum How { Implicit, Assign, Explicit }
+
+fn can_cast(from: u32, to: u32, how: How) -> bool {
+    if from == to || from == UNKNOWN { return true }
+    let (a, b) = (item_type(from), item_type(to))
+    if a != 0 && b != 0 { return can_cast(a, b, how) }
+    if is_number(from) && is_number(to) { return how != .Implicit || number_rank(from) < number_rank(to) }
+    if moment_rank(from) > 0 && moment_rank(to) > 0 { return how != .Implicit || moment_rank(from) < moment_rank(to) }
+    if is_text(from) && is_text(to) { return true }
+    if is_whole(from) && is_whole(to) { return how != .Implicit || number_rank(from) == 0 || to == OID || to == REGCLASS }
+    if is_text(to) { return how != .Implicit }
+    match (from, to) {
+        (JSON, JSONB) | (JSONB, JSON) => how != .Implicit,
+        (TIMESTAMP, TIME) | (TIMESTAMPTZ, TIME) | (INTERVAL, TIME) => how != .Implicit,
+        (TIME, INTERVAL) => true,
+        (BOOL, INT4) | (INT4, BOOL) => how == .Explicit,
+        (JSONB, BOOL) | (JSONB, INT2) | (JSONB, INT4) | (JSONB, INT8) | (JSONB, NUMERIC) | (JSONB, FLOAT4) | (JSONB, FLOAT8) => how == .Explicit,
+        _ => is_text(from) && how == .Explicit,
+    }
+}
+
+/// `t` as a value of the type `to`.
+fn coerce(mut a: Ana, db: Db, t: Typed, to: u32, mod: i64, how: How, at: u64) -> Ex fails { Stop } {
+    if t.ty == UNKNOWN {
+        match t.ex {
+            .Const(.Null) => return .Const(.Null),
+            .Const(.Text(s)) => {
+                let read: Result<Datum, Stop> = try read_value(db, s, to)
+                let value = match move read { .Ok(v) => v, .Err(.Error(e)) => fail .Error(Oops { at: if at == 0 { 0 } else { at + 1 }, ..e }), .Err(.Wait) => fail .Wait }
+                return if mod >= 0 { .Cast { it: .Const(value), from: to, to, mod, is_explicit: how == .Explicit } } else { .Const(value) }
+            }
+            .Param(n) => {
+                if a.params[n] == 0 { a.params[n] = to }
+                let ex = Ex.Param(n)
+                return if a.params[n] != to || mod >= 0 { .Cast { it: ex, from: a.params[n], to, mod, is_explicit: true } } else { ex }
+            }
+            _ => return .Cast { it: t.ex.clone(), from: TEXT, to, mod, is_explicit: true },
+        }
+    }
+    if t.ty == to && (mod < 0 || mod == t.mod) { return t.ex.clone() }
+    if !can_cast(t.ty, to, how) {
+        if how == .Explicit { fail at_error("42846", "cannot cast type ${type_text(db, t.ty)} to ${type_text(db, to)}", at) }
+        fail at_error("42804", "expression is of type ${type_text(db, t.ty)} but type ${type_text(db, to)} is needed", at)
+    }
+    // Texts of all kinds are the same inside.
+    if mod < 0 && is_text(t.ty) && is_text(to) && t.ty != BPCHAR && to != CHAR1 && t.ty != CHAR1 { return t.ex.clone() }
+    .Cast { it: t.ex.clone(), from: t.ty, to, mod, is_explicit: how == .Explicit }
+}
+/// A type for what is still unknown.
+priv fn settled(mut a: Ana, db: Db, t: Typed) -> Typed fails { Stop } { if t.ty == UNKNOWN { Typed { ex: coerce(mut a, db, t, TEXT, -1, .Implicit, 0)?, ty: TEXT } } else { t.clone() } }
+
+/// The type that all of them can have.
+priv fn common(db: Db, types: [u32], what: str, at: u64) -> u32 fails { Stop } {
+    let out: u32 = UNKNOWN
+    for ty in types {
+        if ty == UNKNOWN || ty == out { continue }
+        if out == UNKNOWN { out = ty; continue }
+        if can_cast(ty, out, .Implicit) && !(is_text(ty) && is_text(out) && ty == TEXT) { continue }
+        if can_cast(out, ty, .Implicit) { out = ty; continue }
+        fail at_error("42804", "${what} types ${type_text(db, out)} and ${type_text(db, ty)} cannot be matched", at)
+    }
+    if out == UNKNOWN { TEXT } else { out }
+}
+priv fn unify(mut a: Ana, db: Db, items: [Typed], what: str, at: u64) -> (Vec<Ex>, u32) fails { Stop } {
+    let ty = common(db, [i.ty for i in items], what, at)?
+    let out: Vec<Ex> = []
+    for i in items { out.push(coerce(mut a, db, i, ty, -1, .Implicit, at)?) }
+    (out, ty)
+}
+
+// Names.
+
+priv fn find_var(s: Scope, table: str, name: str, at: u64) -> Option<Var> fails { Stop } {
+    let found: Option<Var> = .None
+    for v in s.vars {
+        if v.name != name || (table != "" && v.table != table) || (table == "" && v.is_hidden) { continue }
+        if found is .Some(_) { fail at_error("42702", "column reference \"${name}\" is ambiguous", at) }
+        found = .Some(v.clone())
+    }
+    found
+}
+priv fn column(mut a: Ana, db: Db, parts: [str], at: u64) -> Typed fails { Stop } {
+    let name = parts[parts.len() - 1]
+    let table = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }
+    let up: u64 = 0
+    while up < a.scopes.len() {
+        let depth = a.scopes.len() - 1 - up
+        if !a.scopes[depth].is_closed {
+            if find_var(a.scopes[depth], table, name, at)? is .Some(v) {
+                a.reach = std.num.min(a.reach, depth)
+                return Typed { ex: .Col { up, at: v.at }, ty: v.ty, mod: v.mod }
+            }
+            // The name of a table is its whole row.
+            if table == "" {
+                let row = [v.clone() for v in a.scopes[depth].vars if v.table == name]
+                if !row.is_empty() {
+                    a.reach = std.num.min(a.reach, depth)
+                    return Typed { ex: .Row { items: [Ex.Col { up, at: v.at } for v in row], types: [v.ty for v in row], names: [v.name.clone() for v in row] }, ty: RECORD }
+                }
+            }
+        }
+        up += 1
+    }
+    if table != "" {
+        let is_there = false
+        for s in a.scopes { for v in s.vars { if v.table == table { is_there = true } } }
+        if !is_there { fail at_error("42P01", "missing FROM-clause entry for table \"${table}\"", at) }
+        fail at_error("42703", "column ${table}.${name} does not exist", at)
+    }
+    fail at_error("42703", "column \"${name}\" does not exist", at)
+}
+
+// Expressions.
+
+fn analyze(mut a: Ana, db: Db, e: Ast) -> Typed fails { Stop } {
+    match e {
+        .Null => Typed { ex: .Const(.Null), ty: UNKNOWN },
+        .Text(s) => Typed { ex: .Const(.Text(s.clone())), ty: UNKNOWN },
+        .Bool(b) => Typed { ex: .Const(.Bool(b)), ty: BOOL },
+        .Number(s) => {
+            let n: Option<i64> = if s.contains(".") || s.contains("e") || s.contains("E") { .None } else { try std.num.parse_i64(s) }
+            if n is .Some(v) { return Typed { ex: .Const(.Int(v)), ty: if fits(v, INT4) { INT4 } else { INT8 } } }
+            Typed { ex: .Const(.Num(Num.parse(s) ?? Num.nan())), ty: NUMERIC }
+        }
+        .Param { n, at } => {
+            if n == 0 || n > 65_535 { fail at_error("42P02", "there is no parameter $$${n}", at) }
+            while a.params.len() < n { a.params.push(0) }
+            let ty = a.params[n - 1]
+            Typed { ex: .Param(n - 1), ty: if ty == 0 { UNKNOWN } else { ty } }
+        }
+        .Name { parts, at } => column(mut a, db, parts, at)?,
+        .Star { at, .. } => fail at_error("42601", "* is not allowed here", at),
+        .Default => fail oops("42601", "DEFAULT is not allowed in this context"),
+        .And(items) => Typed { ex: .And(conditions(mut a, db, items, "AND")?), ty: BOOL },
+        .Or(items) => Typed { ex: .Or(conditions(mut a, db, items, "OR")?), ty: BOOL },
+        .Not(it) => Typed { ex: .Not(condition(mut a, db, it, "NOT")?), ty: BOOL },
+        .IsNull { it, not } => { let t = analyze(mut a, db, it)?; let s = if t.ex is .Param(_) { settled(mut a, db, t)? } else { t }; Typed { ex: .IsNull { it: s.ex, not }, ty: BOOL } }
+        .IsBool { it, value, not } => Typed { ex: .IsBool { it: condition(mut a, db, it, "IS")?, value, not }, ty: BOOL },
+        .Distinct { left, right, not, at } => {
+            let (l, r) = (analyze(mut a, db, left)?, analyze(mut a, db, right)?)
+            let (x, y) = same_type(mut a, db, "=", l, r, at)?
+            Typed { ex: .Distinct { left: x, right: y, not }, ty: BOOL }
+        }
+        .Op { op, left, right, is_prefix, at } => {
+            let r = analyze(mut a, db, right)?
+            if is_prefix { return prefix(mut a, db, op, r, at)? }
+            let l = analyze(mut a, db, left)?
+            // Both sides of a comparison of rows.
+            if left is .Row(xs) { if right is .Row(ys) {
+                if xs.len() != ys.len() { fail at_error("42601", "unequal number of entries in row expressions", at) }
+                if op == "=" || op == "<>" {
+                    let all: Vec<Ex> = []
+                    for i in 0..xs.len() { let (x, y) = (analyze(mut a, db, xs[i])?, analyze(mut a, db, ys[i])?); let o = operator(mut a, db, "=", x, y, at)?; all.push(o.ex) }
+                    return Typed { ex: if op == "=" { .And(all) } else { .Not(.And(all)) }, ty: BOOL }
+                }
+            } }
+            operator(mut a, db, op, l, r, at)?
+        }
+        .In { it, list, not, at } => {
+            let left = analyze(mut a, db, it)?
+            if it is .Row(_) {
+                let any: Vec<Ast> = []
+                for i in list { any.push(.Op { op: "=", left: it.clone(), right: i.clone(), is_prefix: false, at }) }
+                let t = analyze(mut a, db, .Or(any))?
+                return if not { Typed { ex: .Not(t.ex), ty: BOOL } } else { t }
+            }
+            let all: Vec<Typed> = [left]
+            for i in list { all.push(analyze(mut a, db, i)?) }
+            let is_text_in = is_text(all[0].ty) && all[0].ty != UNKNOWN
+            for t in all { if !is_text_in && all[0].ty != UNKNOWN && t.ty != UNKNOWN && !can_cast(t.ty, all[0].ty, .Implicit) && !can_cast(all[0].ty, t.ty, .Implicit) { fail no_operator(db, "=", all[0].ty, t.ty, at) } }
+            let (exs, _) = unify(mut a, db, all, "IN", at)?
+            let first = exs[0].clone()
+            exs.drop_front(1)
+            Typed { ex: .In { it: first, list: exs, not }, ty: BOOL }
+        }
+        .Between { it, low, high, not, at } => {
+            let (x, l, h) = (analyze(mut a, db, it)?, analyze(mut a, db, low)?, analyze(mut a, db, high)?)
+            let both = Ex.And([operator(mut a, db, ">=", x, l, at)?.ex, operator(mut a, db, "<=", x, h, at)?.ex])
+            Typed { ex: if not { .Not(both) } else { both }, ty: BOOL }
+        }
+        .Like { it, pattern, escape, ignores_case, not, at } => {
+            let (x, p, s) = (analyze(mut a, db, it)?, analyze(mut a, db, pattern)?, analyze(mut a, db, escape)?)
+            for t in [x.clone(), p.clone()] { if !is_text(t.ty) { fail no_operator(db, if ignores_case { "~~*" } else { "~~" }, x.ty, p.ty, at) } }
+            let args: Vec<Ex> = [coerce(mut a, db, x, TEXT, -1, .Implicit, at)?, coerce(mut a, db, p, TEXT, -1, .Implicit, at)?]
+            if !(escape is .Null) { args.push(coerce(mut a, db, s, TEXT, -1, .Implicit, at)?) }
+            let ex = Ex.Call { name: if ignores_case { "ilike" } else { "like" }, args, types: [TEXT, TEXT, TEXT], ty: BOOL, is_strict: true }
+            Typed { ex: if not { .Not(ex) } else { ex }, ty: BOOL }
+        }
+        .Cast { it, to, at } => {
+            let (ty, mod) = resolve_type(db, to, at)?
+            // `ARRAY[]::int[]` has its type from here.
+            if it is .List { items, .. } { if item_type(ty) != 0 {
+                let out: Vec<Ex> = []
+                for i in items {
+                    if i is .List { .. } { let inner = analyze(mut a, db, .Cast { it: i.clone(), to: to.clone(), at })?; out.push(inner.ex) }
+                    else { let t = analyze(mut a, db, i)?; out.push(coerce(mut a, db, t, item_type(ty), mod, .Explicit, at)?) }
+                }
+                return Typed { ex: .List(out), ty, mod: -1 }
+            } }
+            let t = analyze(mut a, db, it)?
+            Typed { ex: coerce(mut a, db, t, ty, mod, .Explicit, at)?, ty, mod }
+        }
+        .Call(c) => call_of(mut a, db, c)?,
+        .Case { it, whens, other, at } => {
+            let results: Vec<Typed> = []
+            let tests: Vec<Ex> = []
+            let subject: Option<Typed> = match it { .Some(s) => .Some(analyze(mut a, db, s)?), .None => .None }
+            for w in whens {
+                if subject is .Some(s) { let v = analyze(mut a, db, w.0)?; let o = operator(mut a, db, "=", s, v, at)?; tests.push(o.ex) } else { tests.push(condition(mut a, db, w.0, "CASE/WHEN")?) }
+                results.push(analyze(mut a, db, w.1)?)
+            }
+            results.push(match other { .Some(o) => analyze(mut a, db, o)?, .None => Typed { ex: .Const(.Null), ty: UNKNOWN } })
+            let (exs, ty) = unify(mut a, db, results, "CASE", at)?
+            let pairs: Vec<(Ex, Ex)> = []
+            for i in 0..tests.len() { pairs.push((tests[i].clone(), exs[i].clone())) }
+            Typed { ex: .Case { whens: pairs, other: exs[exs.len() - 1].clone() }, ty }
+        }
+        .Exists(q) => { let query = subquery(mut a, db, q)?; Typed { ex: .Exists(query), ty: BOOL } }
+        .Scalar { query, at } => {
+            let q = subquery(mut a, db, query)?
+            if q.out.len() != 1 { fail at_error("42601", "subquery must return only one column", at) }
+            let (ty, mod) = (q.out[0].ty, q.out[0].mod)
+            Typed { ex: .Scalar(q), ty, mod }
+        }
+        .ListQuery { query, at } => {
+            let q = subquery(mut a, db, query)?
+            if q.out.len() != 1 { fail at_error("42601", "subquery must return only one column", at) }
+            let ty = list_type(q.out[0].ty)
+            Typed { ex: .ListQuery(q), ty }
+        }
+        .List { items, at } => {
+            let all: Vec<Typed> = []
+            for i in items { all.push(analyze(mut a, db, i)?) }
+            if all.is_empty() { fail at_error("42P18", "cannot determine type of empty array", at) }
+            let (exs, ty) = unify(mut a, db, all, "ARRAY", at)?
+            Typed { ex: .List(exs), ty: if item_type(ty) != 0 { ty } else { list_type(ty) } }
+        }
+        .Quant { op, left, right, all, at } => {
+            let l = analyze(mut a, db, left)?
+            let r = analyze(mut a, db, right)?
+            // The list has the type that the left side asks for, unless it says its own.
+            let list_ty = if r.ty == UNKNOWN { list_type(if l.ty == UNKNOWN { TEXT } else if l.ty == VARCHAR { TEXT } else { l.ty }) } else { r.ty }
+            if item_type(list_ty) == 0 { fail at_error("42809", "op ANY/ALL (array) requires array on right side", at) }
+            let list = coerce(mut a, db, r, list_ty, -1, .Implicit, at)?
+            let when = operator(mut a, db, op, if l.ty == UNKNOWN { l } else { Typed { ex: .Held(0), ty: l.ty } }, Typed { ex: .Held(1), ty: item_type(list_ty) }, at)?
+            let first = if l.ty == UNKNOWN { Ex.Const(.Null) } else { l.ex }
+            Typed { ex: .Quant { left: first, list, all, when: when.ex }, ty: BOOL }
+        }
+        .InQuery { it, query, not, at } => {
+            let t = in_query(mut a, db, it, query, "=", false, at)?
+            if not { Typed { ex: .Not(t.ex), ty: BOOL } } else { t }
+        }
+        .QuantQuery { op, left, query, all, at } => in_query(mut a, db, left, query, op, all, at)?,
+        .Row(items) => {
+            let all: Vec<Typed> = []
+            for i in items { let t = analyze(mut a, db, i)?; all.push(settled(mut a, db, t)?) }
+            let names: Vec<str> = []
+            for i in 0..all.len() { names.push("f${i + 1}") }
+            Typed { ex: .Row { types: [t.ty for t in all], items: [t.ex.clone() for t in all], names }, ty: RECORD }
+        }
+        .Index { it, at } => {
+            let list = analyze(mut a, db, it)?
+            let i = analyze(mut a, db, at)?
+            if list.ty == JSONB { return operator(mut a, db, "->", list, i, 0)? }
+            if item_type(list.ty) == 0 { fail oops("42804", "cannot subscript type ${type_text(db, list.ty)} because it does not support subscripting") }
+            Typed { ex: .Call { name: "array_item", args: [list.ex, coerce(mut a, db, i, INT4, -1, .Assign, 0)?], types: [list.ty, INT4], ty: item_type(list.ty), is_strict: true }, ty: item_type(list.ty) }
+        }
+        .Slice { it, from, to } => {
+            let list = analyze(mut a, db, it)?
+            let ends: Vec<Ex> = [list.ex]
+            for (side, usual) in [(from.clone(), 1i64), (to.clone(), 2_147_483_647i64)] { ends.push(match side { .Some(s) => { let t = analyze(mut a, db, s)?; coerce(mut a, db, t, INT4, -1, .Assign, 0)? }, .None => .Const(.Int(usual)) }) }
+            Typed { ex: .Call { name: "array_slice", args: ends, types: [list.ty, INT4, INT4], ty: list.ty, is_strict: true }, ty: list.ty }
+        }
+        .Field { it, name, at } => {
+            let row = analyze(mut a, db, it)?
+            if row.ex is .Row { names, types, .. } { for i in 0..names.len() { if names[i] == name { return Typed { ex: .Field { it: row.ex.clone(), at: i }, ty: types[i] } } } }
+            fail at_error("42703", "column \"${name}\" not found in this row", at)
+        }
+    }
+}
+
+fn condition(mut a: Ana, db: Db, e: Ast, what: str) -> Ex fails { Stop } {
+    let before = std.mem.replace(mut a.place, what.clone())
+    let t = analyze(mut a, db, e)?
+    a.place = before
+    if t.ty != BOOL && t.ty != UNKNOWN { fail oops("42804", "argument of ${what} must be type boolean, not type ${type_text(db, t.ty)}") }
+    coerce(mut a, db, t, BOOL, -1, .Implicit, 0)?
+}
+priv fn conditions(mut a: Ana, db: Db, items: [Ast], what: str) -> Vec<Ex> fails { Stop } { let out: Vec<Ex> = []; for i in items { out.push(condition(mut a, db, i, what)?) }; out }
+
+priv fn in_query(mut a: Ana, db: Db, it: Ast, query: Select, op: str, all: bool, at: u64) -> Typed fails { Stop } {
+    let lefts: Vec<Typed> = []
+    if it is .Row(items) { for i in items { lefts.push(analyze(mut a, db, i)?) } } else { lefts.push(analyze(mut a, db, it)?) }
+    let q = subquery(mut a, db, query)?
+    if q.out.len() != lefts.len() { fail at_error("42601", if q.out.len() > lefts.len() { "subquery has too many columns" } else { "subquery has too few columns" }, at) }
+    let tests: Vec<Ex> = []
+    let values: Vec<Ex> = []
+    for i in 0..lefts.len() {
+        let right = Typed { ex: .Held(lefts.len() + i), ty: q.out[i].ty }
+        if lefts[i].ty == UNKNOWN { values.push(coerce(mut a, db, lefts[i], q.out[i].ty, -1, .Implicit, at)?); lefts[i] = Typed { ex: .Held(i), ty: q.out[i].ty } }
+        else { values.push(lefts[i].ex.clone()); lefts[i] = Typed { ex: .Held(i), ty: lefts[i].ty } }
+        let o = operator(mut a, db, op, lefts[i], right, at)?
+        tests.push(o.ex)
+    }
+    Typed { ex: .InQuery { left: values, query: q, all, when: if tests.len() == 1 { tests[0].clone() } else { .And(tests) } }, ty: BOOL }
+}
+
+priv fn no_operator(db: Db, op: str, l: u32, r: u32, at: u64) -> Stop {
+    .Error(Oops { code: "42883", message: "operator does not exist: ${if l == 0 { "" } else { "${type_text(db, l)} " }}${op} ${type_text(db, r)}", detail: "No operator of that name accepts the given argument types.", hint: "You might need to add explicit type casts.", at: at + 1 })
+}
+
+/// Two values that can be compared, as the same type.
+priv fn same_type(mut a: Ana, db: Db, op: str, l: Typed, r: Typed, at: u64) -> (Ex, Ex) fails { Stop } {
+    let ty = if l.ty == UNKNOWN && r.ty == UNKNOWN { TEXT } else if l.ty == UNKNOWN { r.ty } else if r.ty == UNKNOWN { l.ty }
+        else if l.ty == r.ty { l.ty } else if is_number(l.ty) && is_number(r.ty) { let wide = if number_rank(l.ty) > number_rank(r.ty) { l.ty } else { r.ty }; if wide == FLOAT4 { FLOAT8 } else { wide } }
+        else if is_moment(l.ty) && is_moment(r.ty) { if moment_rank(l.ty) > moment_rank(r.ty) { l.ty } else { r.ty } }
+        else if is_text(l.ty) && is_text(r.ty) { TEXT } else if is_whole(l.ty) && is_whole(r.ty) { INT8 }
+        else if item_type(l.ty) != 0 && item_type(r.ty) != 0 && can_cast(l.ty, r.ty, .Implicit) { r.ty } else if item_type(l.ty) != 0 && item_type(r.ty) != 0 && can_cast(r.ty, l.ty, .Implicit) { l.ty }
+        else { fail no_operator(db, op, l.ty, r.ty, at) }
+    if ty == JSON { fail no_operator(db, op, l.ty, r.ty, at) }
+    // A text against a `varchar` is a `text`.
+    let wanted = if is_text(ty) && ty != CHAR1 { TEXT } else { ty }
+    (coerce(mut a, db, l, wanted, -1, .Assign, at)?, coerce(mut a, db, r, wanted, -1, .Assign, at)?)
+}
+
+fn cmp_of(op: str) -> Option<Cmp> { match op { "=" => .Some(.Eq), "<>" => .Some(.Ne), "<" => .Some(.Lt), "<=" => .Some(.Le), ">" => .Some(.Gt), ">=" => .Some(.Ge), _ => .None } }
+
+priv fn fn_of(name: str, args: Vec<Ex>, types: Vec<u32>, ty: u32) -> Typed { Typed { ex: .Call { name: name.clone(), args: args.clone(), types: types.clone(), ty, is_strict: true }, ty } }
+
+priv fn operator(mut a: Ana, db: Db, op: str, l: Typed, r: Typed, at: u64) -> Typed fails { Stop } {
+    if cmp_of(op) is .Some(c) { let (x, y) = same_type(mut a, db, op, l, r, at)?; return Typed { ex: .Compare { op: c, left: x, right: y }, ty: BOOL } }
+    let (lt, rt) = (l.ty, r.ty)
+    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+        if (is_number(lt) || lt == UNKNOWN) && (is_number(rt) || rt == UNKNOWN) && !(lt == UNKNOWN && rt == UNKNOWN) {
+            let ty = if lt == UNKNOWN { rt } else if rt == UNKNOWN { lt } else if number_rank(lt) > number_rank(rt) { lt } else { rt }
+            if ty == FLOAT4 && lt != rt { ty = FLOAT8 }
+            if op == "%" && (ty == FLOAT4 || ty == FLOAT8) { fail no_operator(db, op, lt, rt, at) }
+            return Typed { ex: .Math { op: op.byte(0), ty, left: coerce(mut a, db, l, ty, -1, .Implicit, at)?, right: coerce(mut a, db, r, ty, -1, .Implicit, at)? }, ty }
+        }
+        if is_moment(lt) || is_moment(rt) || lt == INTERVAL || rt == INTERVAL || lt == TIME || rt == TIME { return moments(mut a, db, op, l, r, at)? }
+    }
+    if op == "||" {
+        if item_type(lt) != 0 || item_type(rt) != 0 {
+            let list = if item_type(lt) != 0 { lt } else { rt }
+            let (x_ty, y_ty) = (if lt == UNKNOWN || item_type(lt) != 0 { list } else { item_type(list) }, if rt == UNKNOWN || item_type(rt) != 0 { list } else { item_type(list) })
+            let args: Vec<Ex> = [coerce(mut a, db, l, x_ty, -1, .Implicit, at)?, coerce(mut a, db, r, y_ty, -1, .Implicit, at)?]
+            return Typed { ex: .Call { name: if x_ty != list { "array_prepend" } else if y_ty != list { "array_append" } else { "array_cat" }, args, types: [x_ty, y_ty], ty: list, is_strict: false }, ty: list }
+        }
+        if lt == JSONB || rt == JSONB { return fn_of("jsonb_concat", [coerce(mut a, db, l, JSONB, -1, .Implicit, at)?, coerce(mut a, db, r, JSONB, -1, .Implicit, at)?], [JSONB, JSONB], JSONB) }
+        if lt == BYTEA && (rt == BYTEA || rt == UNKNOWN) { return fn_of("bytea_concat", [l.ex.clone(), coerce(mut a, db, r, BYTEA, -1, .Implicit, at)?], [BYTEA, BYTEA], BYTEA) }
+        if is_text(lt) || is_text(rt) { return fn_of("text_concat", [coerce(mut a, db, l, TEXT, -1, .Assign, at)?, coerce(mut a, db, r, TEXT, -1, .Assign, at)?], [TEXT, TEXT], TEXT) }
+        fail no_operator(db, op, lt, rt, at)
+    }
+    if lt == JSON || lt == JSONB || ((op == "@>" || op == "<@") && rt == JSONB) {
+        if op == "->" || op == "->>" {
+            let key = if rt == UNKNOWN || is_text(rt) { TEXT } else if is_whole(rt) { INT4 } else { fail no_operator(db, op, lt, rt, at) }
+            return fn_of(if op == "->" { "json_get" } else { "json_get_text" }, [l.ex.clone(), coerce(mut a, db, r, key, -1, .Assign, at)?], [lt, key], if op == "->" { lt } else { TEXT })
+        }
+        if op == "#>" || op == "#>>" || op == "#-" { return fn_of(if op == "#>" { "json_path" } else if op == "#-" { "jsonb_delete_path" } else { "json_path_text" }, [l.ex.clone(), coerce(mut a, db, r, 1009, -1, .Implicit, at)?], [lt, 1009], if op == "#>>" { TEXT } else { lt }) }
+        if op == "@>" || op == "<@" {
+            let (x, y) = (coerce(mut a, db, l, JSONB, -1, .Implicit, at)?, coerce(mut a, db, r, JSONB, -1, .Implicit, at)?)
+            return fn_of("jsonb_contains", if op == "@>" { [x, y] } else { [y, x] }, [JSONB, JSONB], BOOL)
+        }
+        if op == "?" { return fn_of("jsonb_exists", [l.ex.clone(), coerce(mut a, db, r, TEXT, -1, .Implicit, at)?], [JSONB, TEXT], BOOL) }
+        if op == "?|" || op == "?&" { return fn_of(if op == "?|" { "jsonb_exists_any" } else { "jsonb_exists_all" }, [l.ex.clone(), coerce(mut a, db, r, 1009, -1, .Implicit, at)?], [JSONB, 1009], BOOL) }
+        if op == "-" && lt == JSONB {
+            let key = if is_whole(rt) { INT4 } else if item_type(rt) != 0 { 1009u32 } else { TEXT }
+            return fn_of("jsonb_delete", [l.ex.clone(), coerce(mut a, db, r, key, -1, .Assign, at)?], [JSONB, key], JSONB)
+        }
+        fail no_operator(db, op, lt, rt, at)
+    }
+    if (op == "@>" || op == "<@" || op == "&&") && (item_type(lt) != 0 || item_type(rt) != 0) {
+        let (x, y) = same_type(mut a, db, op, l, r, at)?
+        let ty = if item_type(lt) != 0 { lt } else { rt }
+        return fn_of(if op == "&&" { "array_overlap" } else { "array_contains" }, if op == "<@" { [y, x] } else { [x, y] }, [ty, ty], BOOL)
+    }
+    if op == "~~" || op == "~~*" || op == "!~~" || op == "~" || op == "~*" || op == "!~" || op == "!~*" {
+        if !is_text(lt) || !is_text(rt) { fail no_operator(db, op, lt, rt, at) }
+        let name = match op { "~~" | "!~~" => "like", "~~*" => "ilike", "~" | "!~" => "regex", _ => "iregex" }
+        let t = fn_of(name, [coerce(mut a, db, l, TEXT, -1, .Implicit, at)?, coerce(mut a, db, r, TEXT, -1, .Implicit, at)?], [TEXT, TEXT], BOOL)
+        return if op.starts_with("!") { Typed { ex: .Not(t.ex), ty: BOOL } } else { t }
+    }
+    if op == "^" { return fn_of("power", [coerce(mut a, db, l, if lt == NUMERIC || rt == NUMERIC { NUMERIC } else { FLOAT8 }, -1, .Implicit, at)?, coerce(mut a, db, r, if lt == NUMERIC || rt == NUMERIC { NUMERIC } else { FLOAT8 }, -1, .Implicit, at)?], if lt == NUMERIC || rt == NUMERIC { [NUMERIC, NUMERIC] } else { [FLOAT8, FLOAT8] }, if lt == NUMERIC || rt == NUMERIC { NUMERIC } else { FLOAT8 }) }
+    if (op == "&" || op == "|" || op == "#" || op == "<<" || op == ">>") && (is_whole(lt) || lt == UNKNOWN) && (is_whole(rt) || rt == UNKNOWN) {
+        let ty = if lt == UNKNOWN { rt } else if rt == UNKNOWN || op == "<<" || op == ">>" || number_rank(lt) > number_rank(rt) { lt } else { rt }
+        return fn_of("bits${op}", [coerce(mut a, db, l, ty, -1, .Assign, at)?, coerce(mut a, db, r, ty, -1, .Assign, at)?], [ty, ty], ty)
+    }
+    fail no_operator(db, op, lt, rt, at)
+}
+
+/// Dates, times and intervals.
+priv fn moments(mut a: Ana, db: Db, op: str, l: Typed, r: Typed, at: u64) -> Typed fails { Stop } {
+    let (lt, rt) = (l.ty, r.ty)
+    let bad = no_operator(db, op, lt, rt, at)
+    if op == "*" || op == "/" {
+        if lt == INTERVAL && (is_number(rt) || rt == UNKNOWN) { return fn_of(if op == "*" { "interval_mul" } else { "interval_div" }, [l.ex.clone(), coerce(mut a, db, r, FLOAT8, -1, .Implicit, at)?], [INTERVAL, FLOAT8], INTERVAL) }
+        if op == "*" && rt == INTERVAL && (is_number(lt) || lt == UNKNOWN) { return fn_of("interval_mul", [r.ex.clone(), coerce(mut a, db, l, FLOAT8, -1, .Implicit, at)?], [INTERVAL, FLOAT8], INTERVAL) }
+        fail bad
+    }
+    if op == "+" && (rt == DATE || is_moment(rt)) && !is_moment(lt) { return moments(mut a, db, op, r, l, at)? }
+    if is_moment(lt) && (rt == INTERVAL || rt == UNKNOWN && op == "+") {
+        let ty = if lt == DATE { TIMESTAMP } else { lt }
+        return fn_of(if op == "+" { "add_interval" } else { "sub_interval" }, [coerce(mut a, db, l, ty, -1, .Implicit, at)?, coerce(mut a, db, r, INTERVAL, -1, .Implicit, at)?], [ty, INTERVAL], ty)
+    }
+    if lt == DATE && is_whole(rt) { return Typed { ex: .Math { op: op.byte(0), ty: INT8, left: l.ex.clone(), right: r.ex.clone() }, ty: DATE } }
+    if lt == DATE && rt == TIME && op == "+" { return fn_of("add_time", [l.ex.clone(), r.ex.clone()], [DATE, TIME], TIMESTAMP) }
+    if op == "-" && lt == DATE && (rt == DATE || rt == UNKNOWN) { return Typed { ex: .Math { op: '-', ty: INT8, left: l.ex.clone(), right: coerce(mut a, db, r, DATE, -1, .Implicit, at)? }, ty: INT4 } }
+    if op == "-" && (is_moment(lt) || lt == UNKNOWN) && (is_moment(rt) || rt == UNKNOWN) { let (x, y) = same_type(mut a, db, op, l, r, at)?; return fn_of("sub_moments", [x, y], [TIMESTAMPTZ, TIMESTAMPTZ], INTERVAL) }
+    if (lt == INTERVAL || lt == UNKNOWN) && (rt == INTERVAL || rt == UNKNOWN) { return fn_of(if op == "+" { "add_intervals" } else { "sub_intervals" }, [coerce(mut a, db, l, INTERVAL, -1, .Implicit, at)?, coerce(mut a, db, r, INTERVAL, -1, .Implicit, at)?], [INTERVAL, INTERVAL], INTERVAL) }
+    if lt == TIME && rt == INTERVAL { return fn_of(if op == "+" { "time_add" } else { "time_sub" }, [l.ex.clone(), r.ex.clone()], [TIME, INTERVAL], TIME) }
+    if lt == TIME && rt == TIME && op == "-" { return fn_of("sub_moments", [l.ex.clone(), r.ex.clone()], [TIME, TIME], INTERVAL) }
+    fail bad
+}
+
+priv fn prefix(mut a: Ana, db: Db, op: str, r: Typed, at: u64) -> Typed fails { Stop } {
+    if op == "-" {
+        if r.ty == INTERVAL { return fn_of("neg_interval", [r.ex.clone()], [INTERVAL], INTERVAL) }
+        if is_number(r.ty) { return Typed { ex: .Math { op: '-', ty: r.ty, left: .Const(if r.ty == NUMERIC { .Num(Num.from_i64(0)) } else if r.ty == FLOAT8 || r.ty == FLOAT4 { .Float(-0.0) } else { .Int(0) }), right: r.ex.clone() }, ty: r.ty } }
+        if r.ty == UNKNOWN { return Typed { ex: .Math { op: '-', ty: FLOAT8, left: .Const(.Float(-0.0)), right: coerce(mut a, db, r, FLOAT8, -1, .Implicit, at)? }, ty: FLOAT8 } }
+    }
+    if op == "~" && is_whole(r.ty) { return fn_of("bits~", [r.ex.clone()], [r.ty], r.ty) }
+    if op == "@" && is_number(r.ty) { return fn_of("abs", [r.ex.clone()], [r.ty], r.ty) }
+    fail no_operator(db, op, 0, r.ty, at)
+}
+
+// Functions.
+
+priv const AGGREGATES: str = " count sum avg min max bool_and bool_or every string_agg array_agg json_agg jsonb_agg json_object_agg jsonb_object_agg stddev stddev_samp stddev_pop variance var_samp var_pop bit_and bit_or "
+priv const WINDOWS: str = " row_number rank dense_rank percent_rank cume_dist ntile lag lead first_value last_value nth_value "
+
+priv fn call_of(mut a: Ana, db: Db, c: Call) -> Typed fails { Stop } {
+    let name = c.name
+    if c.over is .Some(w) { return window_call(mut a, db, c, w)? }
+    if AGGREGATES.contains(" ${name} ") { return aggregate(mut a, db, c)? }
+    if WINDOWS.contains(" ${name} ") { fail at_error("42809", "window function ${name} requires an OVER clause", c.at) }
+    let args: Vec<Typed> = []
+    for i in c.args { args.push(if i is .Op { op, right, .. } { if op == "=>" { analyze(mut a, db, right)? } else { analyze(mut a, db, i)? } } else { analyze(mut a, db, i)? }) }
+    match name {
+        "coalesce" => { let (exs, ty) = unify(mut a, db, args, "COALESCE", c.at)?; return Typed { ex: .Coalesce(exs), ty } }
+        "greatest" | "least" => { let (exs, ty) = unify(mut a, db, args, std.text.upper(name), c.at)?; return Typed { ex: .Most { items: exs, is_least: name == "least" }, ty } }
+        "nullif" => {
+            if args.len() != 2 { fail at_error("42601", "NULLIF needs two arguments", c.at) }
+            let test_it = operator(mut a, db, "=", args[0], args[1], c.at)?
+            let first = settled(mut a, db, args[0])?
+            return Typed { ex: .Case { whens: [(test_it.ex, .Const(.Null))], other: first.ex }, ty: first.ty }
+        }
+        "make_interval" => {
+            let parts = Vec.filled<Ex>(7, .Const(.Int(0)))
+            parts[6] = .Const(.Float(0.0))
+            for i in 0..c.args.len() {
+                let place = i
+                if c.args[i] is .Op { op, left, .. } { if op == "=>" { if left is .Name { parts: called, .. } { place = match called[0] { "years" => 0, "months" => 1, "weeks" => 2, "days" => 3, "hours" => 4, "mins" => 5, _ => 6 } } } }
+                parts[place] = coerce(mut a, db, args[i], if place == 6 { FLOAT8 } else { INT4 }, -1, .Implicit, c.at)?
+            }
+            return fn_of("make_interval", parts, [INT4, INT4, INT4, INT4, INT4, INT4, FLOAT8], INTERVAL)
+        }
+        _ => {}
+    }
+    let (ex, ty, _) = pick_function(mut a, db, name, args, c.at)?
+    Typed { ex, ty }
+}
+
+/// The function with this name that fits the arguments the best, and whether it makes a set.
+priv fn pick_function(mut a: Ana, db: Db, name: str, args: [Typed], at: u64) -> (Ex, u32, bool) fails { Stop } {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    let is_known = false
+    for i in 0..FUNCTIONS.len() {
+        if FUNCTIONS[i].0 != name { continue }
+        is_known = true
+        let params = param_types(FUNCTIONS[i].1, args.len()) ?? continue
+        let score: u64 = 1
+        let fits_all = true
+        for n in 0..args.len() {
+            let (have, want) = (args[n].ty, params[n])
+            if want == 2276 { score += 2 } else if want == ANYELEMENT { score += 2 } else if want == ANYARRAY { if item_type(have) != 0 { score += 3 } else if have != UNKNOWN { fits_all = false } }
+            else if have == want { score += 5 } else if have == UNKNOWN { score += if want == TEXT { 3 } else { 1 } } else if can_cast(have, want, .Implicit) { score += if is_text(have) { 4 } else if want == FLOAT8 { if is_whole(have) { 4 } else { 2 } } else { 3 } } else { fits_all = false }
+        }
+        if fits_all && score > best_score { best_score = score; best = .Some(i) }
+    }
+    let .Some(i) = best else {
+        // The name of a type is a function that casts, such as `date(...)`.
+        if !is_known && args.len() == 1 { if builtin_type(name) is .Some(ty) { return (coerce(mut a, db, args[0], ty, -1, .Explicit, at)?, ty, false) } }
+        fail .Error(Oops { code: "42883", message: "function ${name}(${std.text.join([type_text(db, t.ty) for t in args], ", ")}) does not exist", detail: if is_known { "No function of that name accepts the given argument types." } else { "There is no function of that name." }, hint: if is_known { "You might need to add explicit type casts." } else { "" }, at: at + 1 })
+    }
+    let params = param_types(FUNCTIONS[i].1, args.len()) ?? []
+    // What `anyelement` stands for.
+    let element: u32 = UNKNOWN
+    for n in 0..args.len() { let have = if params[n] == ANYARRAY { item_type(args[n].ty) } else if params[n] == ANYELEMENT { args[n].ty } else { continue }; if element == UNKNOWN || (have != UNKNOWN && can_cast(element, have, .Implicit)) { element = if have == 0 { UNKNOWN } else { have } } }
+    if element == UNKNOWN { element = TEXT }
+    let exs: Vec<Ex> = []
+    let types: Vec<u32> = []
+    for n in 0..args.len() {
+        let want = match params[n] { ANYARRAY => list_type(element), ANYELEMENT => element, 2276 => if args[n].ty == UNKNOWN && name != "pg_typeof" { TEXT } else { args[n].ty }, w => w }
+        exs.push(coerce(mut a, db, args[n], want, -1, .Implicit, at)?)
+        types.push(want)
+    }
+    let ret = FUNCTIONS[i].2.clone()
+    let is_strict = !ret.starts_with("!")
+    if !is_strict { ret = ret[1..ret.len()].clone() }
+    let is_set = ret.starts_with("setof ")
+    if is_set { ret = ret[6..ret.len()].clone() }
+    let ty = match ret { "anyelement" => element, "anyarray" => list_type(element), "same" => types[0], "text[]" => 1009u32, _ => builtin_type(ret) ?? TEXT }
+    (.Call { name: name.clone(), args: exs, types, ty, is_strict }, ty, is_set)
+}
+pub const ANYELEMENT: u32 = 2283
+pub const ANYARRAY: u32 = 2277
+priv fn param_types(text: str, count: u64) -> Option<Vec<u32>> {
+    let words = if text == "" { [] } else { text.split(",") }
+    let out: Vec<u32> = []
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        let is_many = w.ends_with("...")
+        let is_optional = w.ends_with("?")
+        if is_many { w = w[0..w.len() - 3].clone() }
+        if is_optional { w = w[0..w.len() - 1].clone() }
+        let ty = match w { "any" => 2276u32, "text[]" => 1009, "int4[]" => 1007, _ => builtin_type(w) ?? 0 }
+        if is_many { while out.len() < count { out.push(ty) }; break }
+        if is_optional && out.len() >= count { break }
+        out.push(ty)
+    }
+    if out.len() == count { .Some(out) } else { .None }
+}
+
+priv fn aggregate_type(db: Db, name: str, ty: u32, at: u64) -> (u32, u32) fails { Stop } {
+    // The type of the argument and that of the result.
+    match name {
+        "count" => (ty, INT8),
+        "sum" => if ty == INT2 || ty == INT4 { (ty, INT8) } else if ty == INT8 { (ty, NUMERIC) } else if is_number(ty) || ty == INTERVAL { (ty, ty) } else { fail no_aggregate(db, name, ty, at) },
+        "avg" => if ty == FLOAT4 || ty == FLOAT8 { (ty, FLOAT8) } else if is_number(ty) { (ty, NUMERIC) } else if ty == INTERVAL { (ty, ty) } else { fail no_aggregate(db, name, ty, at) },
+        "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var_samp" | "var_pop" => if ty == FLOAT4 || ty == FLOAT8 { (ty, FLOAT8) } else if is_number(ty) { (ty, NUMERIC) } else { fail no_aggregate(db, name, ty, at) },
+        "min" | "max" => if ty == BOOL || ty == JSON || ty == JSONB || ty == UUID && false { fail no_aggregate(db, name, ty, at) } else if ty == VARCHAR || ty == UNKNOWN { (TEXT, TEXT) } else { (ty, ty) },
+        "bool_and" | "bool_or" | "every" => (BOOL, BOOL), "bit_and" | "bit_or" => (ty, ty),
+        "string_agg" => if ty == BYTEA { (BYTEA, BYTEA) } else { (TEXT, TEXT) },
+        "array_agg" => (if ty == UNKNOWN { TEXT } else { ty }, if item_type(ty) != 0 { ty } else { list_type(if ty == UNKNOWN { TEXT } else { ty }) }),
+        "json_agg" | "json_object_agg" => (if ty == UNKNOWN { TEXT } else { ty }, JSON), _ => (if ty == UNKNOWN { TEXT } else { ty }, JSONB),
+    }
+}
+priv fn no_aggregate(db: Db, name: str, ty: u32, at: u64) -> Stop { .Error(Oops { code: "42883", message: "function ${name}(${type_text(db, ty)}) does not exist", hint: "No function matches the given name and argument types. You might need to add explicit type casts.", at: at + 1 }) }
+
+priv fn aggregate_plan(mut a: Ana, db: Db, c: Call) -> Agg fails { Stop } {
+    let args: Vec<Ex> = []
+    let types: Vec<u32> = []
+    let ty: u32 = INT8
+    if !c.is_star {
+        if c.args.is_empty() { fail at_error("42809", "${c.name}(*) must be used to call a parameterless aggregate function", c.at) }
+        for i in 0..c.args.len() {
+            let t = analyze(mut a, db, c.args[i])?
+            let want = if t.ty == UNKNOWN { TEXT } else { t.ty }
+            if i == 0 { let (needed, ret) = aggregate_type(db, c.name, t.ty, c.at)?; ty = ret; want = if needed == UNKNOWN { TEXT } else { needed } } else if c.name == "string_agg" { want = types[0] }
+            args.push(coerce(mut a, db, t, want, -1, .Implicit, c.at)?)
+            types.push(want)
+        }
+    }
+    let order: Vec<Sort> = []
+    for o in c.order { order.push(sort_of(mut a, db, o)?) }
+    let filter: Option<Ex> = if c.filter.is_empty() { .None } else { .Some(condition(mut a, db, c.filter[0], "FILTER")?) }
+    Agg { name: c.name.clone(), args, types, is_distinct: c.is_distinct, order, filter, ty }
+}
+priv fn sort_of(mut a: Ana, db: Db, o: SortBy) -> Sort fails { Stop } {
+    let t = analyze(mut a, db, o.it)?
+    let s = settled(mut a, db, t)?
+    if s.ty == JSON { fail oops("42883", "could not identify an ordering operator for type json") }
+    Sort { it: .It(s.ex), is_down: o.is_down, nulls_first: o.nulls_first ?? o.is_down }
+}
+priv fn aggregate(mut a: Ana, db: Db, c: Call) -> Typed fails { Stop } {
+    let top = a.scopes.len()
+    if top == 0 || !a.scopes[top - 1].takes_aggs { fail at_error("42803", "aggregate functions are not allowed in ${if a.place == "" { "this place" } else { a.place.clone() }}", c.at) }
+    if a.scopes[top - 1].is_in_agg { fail at_error("42803", "aggregate function calls cannot be nested", c.at) }
+    a.scopes[top - 1].is_in_agg = true
+    let plan = aggregate_plan(mut a, db, c)?
+    a.scopes[top - 1].is_in_agg = false
+    a.reach = std.num.min(a.reach, top - 1)
+    let ty = plan.ty
+    for i in 0..a.scopes[top - 1].aggs.len() { if a.scopes[top - 1].aggs[i] == plan { return Typed { ex: .Agg(i), ty } } }
+    a.scopes[top - 1].aggs.push(plan)
+    Typed { ex: .Agg(a.scopes[top - 1].aggs.len() - 1), ty }
+}
+priv fn window_call(mut a: Ana, db: Db, c: Call, w: Window) -> Typed fails { Stop } {
+    let top = a.scopes.len()
+    if top == 0 || !a.scopes[top - 1].takes_aggs { fail at_error("42P20", "window functions are not allowed in ${if a.place == "" { "this place" } else { a.place.clone() }}", c.at) }
+    let spec = w.clone()
+    if w.base != "" {
+        let base: Option<Window> = .None
+        for (name, it) in a.scopes[top - 1].windows { if name == w.base { base = .Some(it.clone()) } }
+        let .Some(b) = base else { fail at_error("42704", "window \"${w.base}\" does not exist", c.at) }
+        spec = Window { base: "", partition: b.partition.clone(), order: if w.order.is_empty() { b.order.clone() } else { w.order.clone() }, frame: if w.frame == .Usual { b.frame } else { w.frame } }
+    }
+    let it: Agg = if AGGREGATES.contains(" ${c.name} ") { aggregate_plan(mut a, db, c)? } else {
+        if !WINDOWS.contains(" ${c.name} ") { fail at_error("42809", "OVER specified, but ${c.name} is not a window function nor an aggregate function", c.at) }
+        let args: Vec<Ex> = []
+        let types: Vec<u32> = []
+        for i in 0..c.args.len() {
+            let t = analyze(mut a, db, c.args[i])?
+            let want = if i == 0 && c.name != "ntile" { if t.ty == UNKNOWN { TEXT } else { t.ty } } else if i == 2 { types[0] } else { INT4 }
+            args.push(coerce(mut a, db, t, want, -1, .Implicit, c.at)?)
+            types.push(want)
+        }
+        let ty = match c.name { "row_number" | "rank" | "dense_rank" => INT8, "percent_rank" | "cume_dist" => FLOAT8, "ntile" => INT4, _ => if types.is_empty() { TEXT } else { types[0] } }
+        Agg { name: c.name.clone(), args, types, is_distinct: false, order: [], filter: .None, ty }
+    }
+    let partition: Vec<Ex> = []
+    for e in spec.partition { let t = analyze(mut a, db, e)?; let o = settled(mut a, db, t)?; partition.push(o.ex) }
+    let order: Vec<Sort> = []
+    for o in spec.order { order.push(sort_of(mut a, db, o)?) }
+    let ty = it.ty
+    a.reach = std.num.min(a.reach, top - 1)
+    a.scopes[top - 1].wins.push(Win { it, partition, order, frame: spec.frame })
+    Typed { ex: .Win(a.scopes[top - 1].wins.len() - 1), ty }
+}
+
+// Queries.
+
+priv fn subquery(mut a: Ana, db: Db, s: Select) -> Query fails { Stop } {
+    let q = query(mut a, db, s)?
+    settle(mut a, db, mut q)?
+    q
+}
+/// Gives a type to the columns that have none.
+fn settle(mut a: Ana, db: Db, mut q: Query) fails { Stop } { for i in 0..q.out.len() { if q.out[i].ty == UNKNOWN { recast(mut a, db, mut q, i, TEXT, -1, .Implicit)? } } }
+
+/// Changes the type of a column of a query.
+priv fn recast(mut a: Ana, db: Db, mut q: Query, i: u64, to: u32, mod: i64, how: How) fails { Stop } {
+    let from = q.out[i].ty
+    if from == to && mod < 0 { return }
+    recast_plan(mut a, db, mut q.body, i, from, to, mod, how)?
+    q.out[i].ty = to
+    q.out[i].mod = mod
+}
+priv fn recast_plan(mut a: Ana, db: Db, mut p: Plan, i: u64, from: u32, to: u32, mod: i64, how: How) fails { Stop } {
+    let out: Plan = match p {
+        .Core(c) => { let c2 = c.clone(); c2.items[i] = coerce(mut a, db, Typed { ex: c.items[i].clone(), ty: from }, to, mod, how, 0)?; .Core(c2) }
+        .Values(rows) => { let r2 = rows.clone(); for n in 0..rows.len() { r2[n][i] = coerce(mut a, db, Typed { ex: rows[n][i].clone(), ty: from }, to, mod, how, 0)? }; .Values(r2) }
+        .Set { op, all, sides } => { let s2 = sides.clone(); for n in 0..s2.len() { recast(mut a, db, mut s2[n], i, to, mod, how)? }; .Set { op, all, sides: s2 } }
+    }
+    p = out
+}
+
+fn query(mut a: Ana, db: Db, s: Select) -> Query fails { Stop } {
+    let depth = a.scopes.len()
+    let before = std.mem.replace(mut a.reach, 1_000_000)
+    let cte_count = a.ctes.len()
+    let ctes = ctes_of(mut a, db, s.with, s.is_recursive)?
+    let q = body_of(mut a, db, s, ctes)?
+    a.ctes.truncate(cte_count)
+    q.is_free = a.reach >= depth
+    a.reach = std.num.min(before, a.reach)
+    q
+}
+
+priv fn ctes_of(mut a: Ana, db: Db, with: [Cte], is_recursive: bool) -> Vec<CtePlan> fails { Stop } {
+    let out: Vec<CtePlan> = []
+    for c in with {
+        let id = next_id(mut a)
+        let before = std.mem.replace(mut a.reach, 1_000_000)
+        let depth = a.scopes.len()
+        let plan = CtePlan { id, query: [], change: [], is_recursive: false }
+        let columns: Vec<Out> = []
+        match c.it {
+            .Select(s) => {
+                let is_loop = false
+                if is_recursive { if s.body is .Set { op, left, right, .. } { if op == .Union && s.order.is_empty() && mentions(right[0], c.name) {
+                    // The first part says which columns there are.
+                    let first = subquery(mut a, db, left[0])?
+                    columns = [Out { table: 0, column: 0, ..o.clone() } for o in named_out(first.out, c.columns)?]
+                    a.ctes.push(CteInfo { name: c.name.clone(), id, out: columns.clone(), is_free: false })
+                    let rest = query(mut a, db, right[0])?
+                    let _: Option<CteInfo> = try a.ctes.pop()
+                    if rest.out.len() != first.out.len() { fail oops("42601", "each UNION query must have the same number of columns") }
+                    for i in 0..rest.out.len() { recast(mut a, db, mut rest, i, first.out[i].ty, -1, .Assign)? }
+                    let all = if s.body is .Set { all: every, .. } { every } else { true }
+                    plan.query = [Query { body: .Set { op: .Union, all, sides: [first, rest] }, out: columns.clone(), id: next_id(mut a), ctes: [], order: [], limit: .None, offset: .None, locks: [], is_free: true }]
+                    plan.is_recursive = true
+                    is_loop = true
+                } } }
+                if !is_loop { let q = subquery(mut a, db, s)?; columns = named_out(q.out, c.columns)?; plan.query = [q] }
+            }
+            .Insert(_) | .Update(_) | .Delete(_) => { let it = action(mut a, db, c.it)?; columns = named_out(it.out(), c.columns)?; plan.change = [it] }
+            _ => fail oops("42601", "this statement cannot be in WITH"),
+        }
+        let is_free = a.reach >= depth
+        a.reach = std.num.min(before, a.reach)
+        a.ctes.push(CteInfo { name: c.name.clone(), id, out: columns, is_free })
+        out.push(plan)
+    }
+    out
+}
+priv fn named_out(out: [Out], names: [str]) -> Vec<Out> fails { Stop } {
+    if names.len() > out.len() { fail oops("42P10", "table has ${out.len()} columns available but ${names.len()} columns specified") }
+    let all = [o.clone() for o in out]
+    for i in 0..names.len() { all[i].name = names[i].clone() }
+    all
+}
+/// Whether a query reads from a table with this name.
+priv fn mentions(s: Select, name: str) -> bool {
+    match s.body {
+        .Core(c) => { for f in c.from { if from_mentions(f, name) { return true } }; false }
+        .Set { left, right, .. } => mentions(left[0], name) || mentions(right[0], name),
+        .Values(_) => false,
+    }
+}
+priv fn from_mentions(f: From, name: str) -> bool { match f { .Table { name: n, .. } => n.schema == "" && n.name == name, .Query { query, .. } => mentions(query, name), .Join { left, right, .. } => from_mentions(left, name) || from_mentions(right, name), .Call { .. } => false } }
+
+priv fn body_of(mut a: Ana, db: Db, s: Select, ctes: Vec<CtePlan>) -> Query fails { Stop } {
+    let q = Query { id: next_id(mut a), ctes: ctes.clone(), body: .Values([]), order: [], limit: .None, offset: .None, locks: [], out: [], is_free: true }
+    match s.body {
+        .Core(c) => core(mut a, db, c, s, mut q)?,
+        .Values(rows) => {
+            let all: Vec<Vec<Typed>> = []
+            a.scopes.push(new_scope())
+            for r in rows {
+                if r.len() != rows[0].len() { fail oops("42601", "VALUES lists must all be the same length") }
+                let row: Vec<Typed> = []
+                for e in r { row.push(analyze(mut a, db, e)?) }
+                all.push(row)
+            }
+            let _: Option<Scope> = try a.scopes.pop()
+            let plan: Vec<Vec<Ex>> = [[] for _ in rows]
+            for i in 0..rows[0].len() {
+                let column_of = [r[i].clone() for r in all]
+                let is_open = true
+                for t in column_of { if t.ty != UNKNOWN { is_open = false } }
+                let ty: u32 = UNKNOWN
+                if is_open { for n in 0..plan.len() { plan[n].push(column_of[n].ex.clone()) } } else {
+                    let (exs, found) = unify(mut a, db, column_of, "VALUES", 0)?
+                    ty = found
+                    for n in 0..plan.len() { plan[n].push(exs[n].clone()) }
+                }
+                q.out.push(Out { name: "column${i + 1}", ty })
+            }
+            q.body = .Values(plan)
+        }
+        .Set { op, all, left, right } => {
+            let (l, r) = (query(mut a, db, left[0])?, query(mut a, db, right[0])?)
+            let what = match op { .Union => "UNION", .Intersect => "INTERSECT", .Except => "EXCEPT" }
+            if l.out.len() != r.out.len() { fail oops("42601", "each ${what} query must have the same number of columns") }
+            for i in 0..l.out.len() {
+                let ty = common(db, [l.out[i].ty, r.out[i].ty], what, 0)?
+                recast(mut a, db, mut l, i, ty, -1, .Implicit)?
+                recast(mut a, db, mut r, i, ty, -1, .Implicit)?
+                q.out.push(Out { name: l.out[i].name.clone(), ty })
+            }
+            q.body = .Set { op, all, sides: [l, r] }
+        }
+    }
+    if !(s.body is .Core(_)) {
+        if !s.locks.is_empty() { fail oops("0A000", "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT") }
+        for o in s.order {
+            let place: Option<u64> = match o.it {
+                .Number(n) => { let i: Option<u64> = try std.num.parse_u64(n); match i { .Some(v) => if v >= 1 && v <= q.out.len() { .Some(v - 1) } else { fail oops("42P10", "ORDER BY position ${v} is not in select list") }, .None => .None } }
+                .Name { parts, .. } => q.out.find_index({ x => x.name == parts[0] }), _ => .None,
+            }
+            q.order.push(Sort { it: .Item(place ?? fail oops("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")), is_down: o.is_down, nulls_first: o.nulls_first ?? o.is_down })
+        }
+    }
+    a.scopes.push(new_scope())
+    if s.limit is .Some(l) { let t = analyze(mut a, db, l)?; q.limit = .Some(coerce(mut a, db, t, INT8, -1, .Assign, 0)?) }
+    if s.offset is .Some(l) { let t = analyze(mut a, db, l)?; q.offset = .Some(coerce(mut a, db, t, INT8, -1, .Assign, 0)?) }
+    let _: Option<Scope> = try a.scopes.pop()
+    q
+}
+
+/// Whether the name of an expression is stronger than that of a type around it.
+priv fn is_named(e: Ast) -> bool { match e { .Bool(_) | .Number(_) | .Text(_) | .Null | .Param { .. } => false, .Cast { it, .. } | .Index { it, .. } | .Slice { it, .. } => is_named(it), .Case { other, .. } => match other { .Some(o) => is_named(o), .None => false }, _ => true } }
+/// A name for a column that has none, as PostgreSQL chooses it.
+priv fn guessed_name(e: Ast) -> str {
+    match e {
+        .Name { parts, .. } => parts[parts.len() - 1].clone(), .Call(c) => c.name.clone(), .Field { name, .. } => name.clone(), .Bool(_) => "bool",
+        .Cast { it, to, .. } => { let inner = guessed_name(it); if inner == "?column?" || !is_named(it) { let ty = builtin_type(to.name); match ty { .Some(t) => { for x in TYPES { if x.2 == t { return x.1.clone() } }; to.name.clone() }, .None => to.name.clone() } } else { inner } }
+        .Case { other, .. } => { if other is .Some(o) { let inner = guessed_name(o); if inner != "?column?" && !(o is .Bool(_)) { return inner } }; "case" }
+        .Exists(_) => "exists", .List { .. } | .ListQuery { .. } => "array", .Row(_) => "row", .Index { it, .. } | .Slice { it, .. } => guessed_name(it),
+        .Scalar { query, .. } => if query.body is .Core(c) { if c.items.is_empty() { "?column?" } else if c.items[0].name != "" { c.items[0].name.clone() } else { guessed_name(c.items[0].it) } } else { "column1" },
+        _ => "?column?",
+    }
+}
+
+priv struct Layout { width: u64, leaves: u64, tables: Vec<(str, u64, u32, bool)> }
+
+/// Makes the items of a list of columns, with `*` written out.
+priv fn items_of(mut a: Ana, db: Db, items: [Item], mut out: Vec<Out>, mut sets: Vec<u64>) -> Vec<Ex> fails { Stop } {
+    let exs: Vec<Ex> = []
+    let top = a.scopes.len() - 1
+    for i in items {
+        if i.it is .Star { of, at } {
+            let found = false
+            for v in a.scopes[top].vars.clone() {
+                if (of.is_empty() && v.is_hidden) || (!of.is_empty() && v.table != of[of.len() - 1]) { continue }
+                found = true
+                exs.push(.Col { up: 0, at: v.at })
+                out.push(Out { name: v.name.clone(), ty: v.ty, mod: v.mod, table: v.oid, column: v.column })
+            }
+            if !found && !of.is_empty() { fail at_error("42P01", "missing FROM-clause entry for table \"${of[of.len() - 1]}\"", at) }
+            if !found && a.scopes[top].vars.is_empty() && of.is_empty() { fail at_error("42601", "SELECT * with no tables specified is not valid", at) }
+            a.reach = std.num.min(a.reach, top)
+            continue
+        }
+        // A function that makes a set, in the list of columns.
+        if i.it is .Call(c) { if c.over is .None { if is_set_function(c.name) {
+            let args: Vec<Typed> = []
+            for x in c.args { args.push(analyze(mut a, db, x)?) }
+            let (ex, ty, _) = pick_function(mut a, db, c.name, args, c.at)?
+            sets.push(exs.len())
+            exs.push(ex)
+            out.push(Out { name: if i.name != "" { i.name.clone() } else { c.name.clone() }, ty })
+            continue
+        } } }
+        let t = analyze(mut a, db, i.it)?
+        let o = Out { name: if i.name != "" { i.name.clone() } else { guessed_name(i.it) }, ty: t.ty, mod: t.mod }
+        if t.ex is .Col { up, at } { if up == 0 { for v in a.scopes[top].vars { if v.at == at { o.table = v.oid; o.column = v.column; break } } } }
+        exs.push(t.ex)
+        out.push(o)
+    }
+    exs
+}
+fn is_set_function(name: str) -> bool { " unnest generate_series generate_subscripts jsonb_array_elements json_array_elements jsonb_array_elements_text json_array_elements_text jsonb_object_keys json_object_keys jsonb_each json_each jsonb_each_text json_each_text regexp_split_to_table string_to_table regexp_matches ".contains(" ${name} ") }
+
+priv fn core(mut a: Ana, db: Db, c: Core, s: Select, mut q: Query) fails { Stop } {
+    a.scopes.push(new_scope())
+    let top = a.scopes.len() - 1
+    let layout = Layout { width: 0, leaves: 0, tables: [] }
+    let source: Option<Source> = .None
+    for f in c.from {
+        let from = layout.width
+        let leaf = layout.leaves
+        let next = source_of(mut a, db, f, mut layout, s.locks, false)?
+        source = match source { .None => .Some(next), .Some(left) => .Some(.Join { kind: .Inner, left, right: next, on: .None, left_from: 0, right_from: from, right_to: layout.width, leaf_from: leaf, leaf_to: layout.leaves }) }
+    }
+    let where: Option<Ex> = match c.where { .Some(w) => .Some(condition(mut a, db, w, "WHERE")?), .None => .None }
+    if where is .Some(w) { if source is .Some(from) { let pushed = from.clone(); push_filters(mut pushed, w); source = .Some(pushed) } }
+    a.scopes[top].takes_aggs = true
+    a.scopes[top].windows = c.windows.clone()
+    let sets: Vec<u64> = []
+    let items = items_of(mut a, db, c.items, mut q.out, mut sets)?
+    // `GROUP BY` can name a column of the tables, a result, or the place of a result.
+    let group: Vec<Ex> = []
+    for g in c.group {
+        if g is .Number(n) {
+            let i = std.num.parse_u64(n) ?? 0
+            if i < 1 || i > items.len() { fail oops("42P10", "GROUP BY position ${n} is not in select list") }
+            if q.out[i - 1].ty == UNKNOWN { continue }
+            group.push(items[i - 1].clone())
+            continue
+        }
+        if g is .Name { parts, at } { if parts.len() == 1 { if find_var(a.scopes[top], "", parts[0], at)? is .None { if q.out.find_index({ o => o.name == parts[0] }) is .Some(i) { group.push(items[i].clone()); continue } } } }
+        let t = analyze(mut a, db, g)?
+        let o = settled(mut a, db, t)?
+        group.push(o.ex)
+    }
+    let having: Option<Ex> = match c.having { .Some(h) => .Some(condition(mut a, db, h, "HAVING")?), .None => .None }
+    for o in s.order {
+        let place: Option<u64> = match o.it {
+            .Number(n) => { let i = std.num.parse_u64(n) ?? 0; if i < 1 || i > items.len() { fail oops("42P10", "ORDER BY position ${n} is not in select list") }; .Some(i - 1) }
+            .Name { parts, .. } => if parts.len() == 1 { q.out.find_index({ x => x.name == parts[0] }) } else { .None }, _ => .None,
+        }
+        q.order.push(match place { .Some(i) => Sort { it: .Item(i), is_down: o.is_down, nulls_first: o.nulls_first ?? o.is_down }, .None => { let made = sort_of(mut a, db, o)?; if made.it is .It(ex) { if items.find_index({ x => x == ex }) is .Some(i) { made.it = .Item(i) } }; made } })
+    }
+    let distinct_on: Vec<Ex> = []
+    for e in c.distinct_on {
+        if e is .Number(n) { distinct_on.push(items[(std.num.parse_u64(n) ?? 1) - 1].clone()); continue }
+        let t = analyze(mut a, db, e)?
+        let o = settled(mut a, db, t)?
+        distinct_on.push(o.ex)
+    }
+    if c.distinct { for o in q.order { if o.it is .It(_) { fail oops("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list") } } }
+    for i in 0..q.out.len() { if q.out[i].ty == JSON && c.distinct { fail oops("42883", "could not identify an equality operator for type json") } }
+    let .Ok(scope) = try a.scopes.pop() else { return }
+    let is_grouped = !scope.aggs.is_empty() || !group.is_empty() || having is .Some(_)
+    if is_grouped {
+        for i in items { check_grouped(i, group, scope, db)? }
+        for o in q.order { if o.it is .It(e) { check_grouped(e, group, scope, db)? } }
+        if having is .Some(h) { check_grouped(h, group, scope, db)? }
+    }
+    if !s.locks.is_empty() {
+        if is_grouped { fail oops("0A000", "FOR UPDATE is not allowed with ${if group.is_empty() { "aggregate functions" } else { "GROUP BY clause" }}") }
+        if c.distinct || !distinct_on.is_empty() { fail oops("0A000", "FOR UPDATE is not allowed with DISTINCT clause") }
+        if !scope.wins.is_empty() { fail oops("0A000", "FOR UPDATE is not allowed with window functions") }
+        for l in s.locks {
+            for name in l.of { let is_there = false; for t in layout.tables { if t.0 == name { is_there = true } }; if !is_there { fail oops("42P01", "relation \"${name}\" in FOR UPDATE clause not found in FROM clause") } }
+            for (alias, leaf, oid, can_be_null) in layout.tables {
+                if oid == 0 || (!l.of.is_empty() && !l.of.contains(alias)) { continue }
+                if can_be_null { fail oops("0A000", "FOR UPDATE cannot be applied to the nullable side of an outer join") }
+                q.locks.push(LockPlan { leaf, table: oid, strength: l.strength, on_lock: l.on_lock })
+            }
+        }
+    }
+    q.body = .Core(CorePlan { source, width: layout.width, leaves: layout.leaves, where, is_grouped, group, aggs: scope.aggs.clone(), having, wins: scope.wins.clone(), items, distinct: c.distinct, distinct_on, sets })
+}
+
+/// A column that is neither in `GROUP BY` nor in an aggregate has no single value.
+priv fn check_grouped(e: Ex, group: [Ex], scope: Scope, db: Db) fails { Stop } {
+    for g in group { if g == e { return } }
+    if e is .Col { up, at } {
+        if up > 0 { return }
+        for v in scope.vars {
+            if v.at != at { continue }
+            // With the primary key of its table, the other columns have one value too.
+            if v.oid != 0 { if table_at(db, v.oid) is .Some(i) { for x in db.tables[i].indexes {
+                if !x.is_primary { continue }
+                let has_all = true
+                for k in x.columns { let is_there = false; for w in scope.vars { if w.table == v.table && w.oid == v.oid && w.column == k + 1 { for g in group { if g is .Col { up: u, at: p } { if u == 0 && p == w.at { is_there = true } } } } }; if !is_there { has_all = false } }
+                if has_all { return }
+            } } }
+            fail oops("42803", "column \"${if v.table == "" { "" } else { "${v.table}." }}${v.name}\" must appear in the GROUP BY clause or be used in an aggregate function")
+        }
+    }
+    let bad: Option<Stop> = .None
+    each_part(e) { p => { let r: Result<(), Stop> = try check_grouped(p, group, scope, db); if r is .Err(x) { if bad is .None { bad = .Some(x.clone()) } } } }
+    if bad is .Some(b) { fail b.clone() }
+}
+
+/// Gives each table the conditions that need nothing else.
+priv fn push_filters(mut s: Source, where: Ex) {
+    let all: Vec<Ex> = if where is .And(items) { items.clone() } else { [where.clone()] }
+    for e in all { let n = needs_of(e); if n.is_plain && n.low <= n.high { push_filter(mut s, e, n) } }
+}
+priv fn push_filter(mut s: Source, e: Ex, n: Needs) {
+    let out: Option<Source> = match s {
+        .Table { oid, leaf, at, count, filters } => if n.low >= at && n.high < at + count { let more = filters.clone(); more.push(e.clone()); .Some(.Table { oid, leaf, at, count, filters: more }) } else { .None },
+        .Join { kind, left, right, on, left_from, right_from, right_to, leaf_from, leaf_to } => {
+            let (l, r) = (left.clone(), right.clone())
+            if kind == .Inner || kind == .Left { push_filter(mut l, e, n) }
+            if kind == .Inner || kind == .Right { push_filter(mut r, e, n) }
+            .Some(.Join { kind, left: l, right: r, on: on.clone(), left_from, right_from, right_to, leaf_from, leaf_to })
+        }
+        _ => .None,
+    }
+    if out is .Some(o) { s = o.clone() }
+}
+
+priv fn add_vars(mut a: Ana, mut layout: Layout, alias: str, out: [Out], names: [str]) -> (u64, u64) fails { Stop } {
+    let top = a.scopes.len() - 1
+    if alias != "" { for v in a.scopes[top].vars { if v.table == alias { fail oops("42712", "table name \"${alias}\" specified more than once") } } }
+    let at = layout.width
+    for i in 0..out.len() {
+        let name = if i < names.len() { names[i].clone() } else { out[i].name.clone() }
+        a.scopes[top].vars.push(Var { table: alias.clone(), name, ty: out[i].ty, mod: out[i].mod, at: at + i, oid: out[i].table, column: out[i].column, is_hidden: false })
+    }
+    layout.width += out.len()
+    (at, out.len())
+}
+fn table_out(t: Table) -> Vec<Out> { [Out { name: t.columns[i].name.clone(), ty: t.columns[i].ty, mod: t.columns[i].mod, table: t.oid, column: i + 1 } for i in 0..t.columns.len()] }
+
+/// One entry of `FROM`. `can_be_null` is for the side of an outer join that can be without a row.
+priv fn source_of(mut a: Ana, db: Db, f: From, mut layout: Layout, locks: [LockBy], can_be_null: bool) -> Source fails { Stop } {
+    let top = a.scopes.len() - 1
+    match f {
+        .Table { name, alias, columns } => {
+            let called = if alias == "" { name.name.clone() } else { alias.clone() }
+            if name.schema == "" {
+                let n = a.ctes.len()
+                while n > 0 {
+                    n -= 1
+                    if a.ctes[n].name != name.name { continue }
+                    let id = a.ctes[n].id
+                    let out = [Out { table: 0, ..o.clone() } for o in a.ctes[n].out]
+                    if !a.ctes[n].is_free { a.reach = 0 }
+                    let (at, count) = add_vars(mut a, mut layout, called, out, columns)?
+                    return .Cte { id, at, count }
+                }
+            }
+            if find_table(db, a.xid, name.schema, name.name) is .Some(i) {
+                if db.tables[i].view is .Some(v) {
+                    // A view sees nothing of the query around it.
+                    let saved = (std.mem.replace(mut a.scopes, []), std.mem.replace(mut a.ctes, []))
+                    let made: Result<Query, Stop> = try subquery(mut a, db, v)
+                    a.scopes = saved.0
+                    a.ctes = saved.1
+                    let q = match move made { .Ok(x) => x, .Err(e) => fail e }
+                    let out = named_out(q.out, db.tables[i].view_columns)?
+                    let (at, count) = add_vars(mut a, mut layout, called, out, columns)?
+                    layout.tables.push((called, 0, 0, can_be_null))
+                    return .Query { query: q, at, count }
+                }
+                let out = table_out(db.tables[i])
+                let (at, count) = add_vars(mut a, mut layout, called, out, columns)?
+                let dropped = [n for n in 0..db.tables[i].columns.len() if db.tables[i].columns[n].is_dropped]
+                for n in 0..a.scopes[top].vars.len() { let v = a.scopes[top].vars[n].clone(); if v.at >= at && dropped.contains(v.at - at) { a.scopes[top].vars[n].name = "\0"; a.scopes[top].vars[n].is_hidden = true; a.scopes[top].vars[n].table = "\0" } }
+                let leaf = layout.leaves
+                layout.leaves += 1
+                layout.tables.push((called, leaf, db.tables[i].oid, can_be_null))
+                return .Table { oid: db.tables[i].oid, leaf, at, count, filters: [] }
+            }
+            if system_columns(name.schema, name.name) is .Some(out) { let (at, count) = add_vars(mut a, mut layout, called, out, columns)?; return .System { name: if name.schema == "information_schema" { "i.${name.name}" } else { name.name.clone() }, at, count } }
+            fail no_table(name)
+        }
+        .Query { query: s, alias, columns, is_lateral } => {
+            a.scopes[top].is_closed = !is_lateral
+            let inner = s.clone()
+            // `FOR UPDATE` outside also locks what is inside.
+            for l in locks { if (l.of.is_empty() || l.of.contains(alias)) && inner.body is .Core(_) && inner.locks.is_empty() { inner.locks.push(LockBy { of: [], ..l.clone() }) } }
+            let made: Result<Query, Stop> = try subquery(mut a, db, inner)
+            a.scopes[top].is_closed = false
+            let q = match move made { .Ok(x) => x, .Err(e) => fail e }
+            let (at, count) = add_vars(mut a, mut layout, alias, q.out, columns)?
+            layout.tables.push((alias.clone(), 0, 0, can_be_null))
+            .Query { query: q, at, count }
+        }
+        .Call { calls, alias, columns, has_count, types } => {
+            let .Call(c) = calls[0] else { fail oops("42601", "syntax error in FROM") }
+            let args: Vec<Typed> = []
+            for x in c.args { args.push(analyze(mut a, db, x)?) }
+            let called = if alias == "" { c.name.clone() } else { alias.clone() }
+            let out: Vec<Out> = []
+            let exs: Vec<Ex> = []
+            let arg_types: Vec<u32> = []
+            if c.name == "unnest" {
+                for t in args {
+                    let s = if t.ty == UNKNOWN { Typed { ex: coerce(mut a, db, t, 1009, -1, .Implicit, c.at)?, ty: 1009 } } else { t.clone() }
+                    if item_type(s.ty) == 0 { fail at_error("42883", "function unnest(${type_text(db, s.ty)}) does not exist", c.at) }
+                    exs.push(s.ex)
+                    arg_types.push(s.ty)
+                    out.push(Out { name: if args.len() == 1 && alias != "" { alias.clone() } else { "unnest" }, ty: item_type(s.ty) })
+                }
+            } else if c.name == "jsonb_to_recordset" || c.name == "json_to_recordset" || c.name == "jsonb_to_record" || c.name == "json_to_record" {
+                exs.push(coerce(mut a, db, args[0], if c.name.starts_with("jsonb") { JSONB } else { JSON }, -1, .Implicit, c.at)?)
+                if types.len() != columns.len() || types.is_empty() { fail at_error("42601", "a column definition list is required for functions returning \"record\"", c.at) }
+                for i in 0..types.len() { let (ty, mod) = resolve_type(db, types[i], c.at)?; out.push(Out { name: columns[i].clone(), ty, mod }) }
+            } else {
+                let (ex, ty, _) = pick_function(mut a, db, c.name, args, c.at)?
+                let .Call { args: xs, types: ts, .. } = ex else { fail at_error("0A000", "this function cannot be in FROM here", c.at) }
+                exs = xs.clone()
+                arg_types = ts.clone()
+                if c.name.contains("_each") { out = [Out { name: "key", ty: TEXT }, Out { name: "value", ty: if c.name.ends_with("_text") { TEXT } else if c.name.starts_with("jsonb") { JSONB } else { JSON } }] }
+                else { out = [Out { name: if alias != "" { alias.clone() } else if c.name.contains("_array_elements") { "value" } else { c.name.clone() }, ty }] }
+            }
+            if has_count { out.push(Out { name: "ordinality", ty: INT8 }) }
+            let (at, count) = add_vars(mut a, mut layout, called, out, columns)?
+            .Call { name: c.name.clone(), args: exs, types: arg_types, at, count, has_count, out }
+        }
+        .Join { kind, left, right, on, using, is_natural } => {
+            let left_from = layout.width
+            let l = source_of(mut a, db, left, mut layout, locks, can_be_null || kind == .Right || kind == .Full)?
+            let right_from = layout.width
+            let leaf_from = layout.leaves
+            let vars_from = a.scopes[top].vars.len()
+            let r = source_of(mut a, db, right, mut layout, locks, can_be_null || kind == .Left || kind == .Full)?
+            let shared = using.clone()
+            if is_natural { for i in 0..vars_from { let v = a.scopes[top].vars[i]; if v.at >= left_from && !v.is_hidden { for n in vars_from..a.scopes[top].vars.len() { if a.scopes[top].vars[n].name == v.name && !shared.contains(v.name) { shared.push(v.name.clone()) } } } } }
+            let test_it: Option<Ex> = .None
+            if !shared.is_empty() {
+                let all: Vec<Ex> = []
+                for name in shared {
+                    let (x, y): (Option<u64>, Option<u64>) = (.None, .None)
+                    for i in 0..a.scopes[top].vars.len() { let v = a.scopes[top].vars[i]; if v.name == name && !v.is_hidden && v.at >= left_from { if i < vars_from { x = .Some(i) } else { y = .Some(i) } } }
+                    let i = x ?? fail oops("42703", "column \"${name}\" specified in USING clause does not exist in left table")
+                    let n = y ?? fail oops("42703", "column \"${name}\" specified in USING clause does not exist in right table")
+                    let (v, w) = (a.scopes[top].vars[i].clone(), a.scopes[top].vars[n].clone())
+                    let o = operator(mut a, db, "=", Typed { ex: .Col { up: 0, at: v.at }, ty: v.ty }, Typed { ex: .Col { up: 0, at: w.at }, ty: w.ty }, 0)?
+                    all.push(o.ex)
+                    // Without a table before it, the name means the side that always has a row.
+                    if kind == .Right { a.scopes[top].vars[i].is_hidden = true } else { a.scopes[top].vars[n].is_hidden = true }
+                }
+                test_it = .Some(.And(all))
+            } else if on is .Some(e) { test_it = .Some(condition(mut a, db, e, "JOIN/ON")?) }
+            .Join { kind, left: l, right: r, on: test_it, left_from, right_from, right_to: layout.width, leaf_from, leaf_to: layout.leaves }
+        }
+    }
+}
+
+// Changes.
+
+priv fn rules_of(t: Table) -> Rules {
+    Rules {
+        required: [i for i in 0..t.columns.len() if t.columns[i].is_required && !t.columns[i].is_dropped],
+        generated: [(i, t.columns[i].default.clone() ?? .Const(.Null)) for i in 0..t.columns.len() if t.columns[i].is_generated && !t.columns[i].is_dropped],
+        checks: [(c.name.clone(), c.it.clone()) for c in t.checks],
+    }
+}
+priv fn writable(db: Db, xid: u64, n: Named) -> u64 fails { Stop } {
+    let i = find_table(db, xid, n.schema, n.name) ?? fail no_table(n)
+    if db.tables[i].view is .Some(_) { fail oops("55000", "cannot change the view \"${n.name}\"") }
+    i
+}
+priv fn column_at(t: Table, name: str) -> u64 fails { Stop } {
+    for i in 0..t.columns.len() { if t.columns[i].name == name && !t.columns[i].is_dropped { return i } }
+    fail oops("42703", "column \"${name}\" of relation \"${t.name}\" does not exist")
+}
+/// A value for a column: the error names the column.
+priv fn assign(mut a: Ana, db: Db, t: Typed, c: Column) -> Ex fails { Stop } {
+    if t.ty != UNKNOWN && !can_cast(t.ty, c.ty, .Assign) { fail .Error(Oops { code: "42804", message: "column \"${c.name}\" is of type ${type_text(db, c.ty)} but expression is of type ${type_text(db, t.ty)}", hint: "You will need to rewrite or cast the expression." }) }
+    coerce(mut a, db, t, c.ty, c.mod, .Assign, 0)?
+}
+
+fn action(mut a: Ana, db: Db, s: Statement) -> Action fails { Stop } {
+    let cte_count = a.ctes.len()
+    let out = match s { .Insert(i) => insert(mut a, db, i)?, .Update(u) => update(mut a, db, u)?, .Delete(d) => delete(mut a, db, d)?, _ => fail oops("XX000", "not a change") }
+    a.ctes.truncate(cte_count)
+    out
+}
+
+priv fn insert(mut a: Ana, db: Db, s: Insert) -> Action fails { Stop } {
+    let ctes = ctes_of(mut a, db, s.with, false)?
+    let i = writable(db, a.xid, s.table)?
+    let t = db.tables[i]
+    let columns: Vec<u64> = []
+    if s.columns.is_empty() { for n in 0..t.columns.len() { if !t.columns[n].is_dropped { columns.push(n) } } } else { for c in s.columns { let n = column_at(t, c)?; if columns.contains(n) { fail oops("42701", "column \"${c}\" specified more than once") }; columns.push(n) } }
+    let defaults = [t.columns[n].default.clone() ?? .Const(.Null) for n in 0..t.columns.len()]
+    let rows: Vec<Vec<Ex>> = []
+    let source: Vec<Query> = []
+    let targets: Vec<Ex> = []
+    let is_values = s.source is .None
+    if s.source is .Some(q) { if q.body is .Values(lists) { if q.with.is_empty() && q.order.is_empty() && q.limit is .None {
+        is_values = true
+        a.scopes.push(new_scope())
+        for list in lists {
+            if list.len() > columns.len() { fail oops("42601", "INSERT has more expressions than target columns") }
+            if list.len() < columns.len() && !s.columns.is_empty() { fail oops("42601", "INSERT has more target columns than expressions") }
+            let row = defaults.clone()
+            for n in 0..list.len() {
+                let c = t.columns[columns[n]]
+                if list[n] is .Default { continue }
+                if c.is_generated || (c.identity == .Some(true) && !s.is_overriding) { fail .Error(Oops { code: "428C9", message: "cannot insert a non-DEFAULT value into column \"${c.name}\"", detail: if c.is_generated { "Column \"${c.name}\" is a generated column." } else { "Column \"${c.name}\" is an identity column defined as GENERATED ALWAYS." }, hint: if c.is_generated { "" } else { "Use OVERRIDING SYSTEM VALUE to override." } }) }
+                let v = analyze(mut a, db, list[n])?
+                row[columns[n]] = assign(mut a, db, v, c)?
+            }
+            rows.push(row)
+        }
+        let _: Option<Scope> = try a.scopes.pop()
+    } }
+        if !is_values {
+            let made = query(mut a, db, q)?
+            if made.out.len() > columns.len() { fail oops("42601", "INSERT has more expressions than target columns") }
+            if made.out.len() < columns.len() && !s.columns.is_empty() { fail oops("42601", "INSERT has more target columns than expressions") }
+            targets = defaults.clone()
+            for n in 0..made.out.len() {
+                let c = t.columns[columns[n]]
+                if made.out[n].ty == UNKNOWN { recast(mut a, db, mut made, n, c.ty, c.mod, .Assign)? }
+                targets[columns[n]] = assign(mut a, db, Typed { ex: .Col { up: 0, at: n }, ty: made.out[n].ty, mod: made.out[n].mod }, c)?
+            }
+            source.push(made)
+        }
+    } else { rows.push(defaults.clone()) }
+    let alias = if s.alias == "" { s.table.name.clone() } else { s.alias.clone() }
+    a.scopes.push(new_scope())
+    let layout = Layout { width: 0, leaves: 0, tables: [] }
+    let _ = add_vars(mut a, mut layout, alias, table_out(t), [])?
+    hide_dropped(mut a, t)
+    let conflict: Option<ConflictPlan> = .None
+    if s.conflict is .Some(c) {
+        let plan = ConflictPlan { indexes: arbiters(mut a, db, t, c)?, set: .None, where: .None }
+        if c.set is .Some(set) {
+            let _ = add_vars(mut a, mut layout, "excluded", table_out(t), [])?
+            // Without a table before it, a name means the row that is there.
+            let top = a.scopes.len() - 1
+            for n in t.columns.len()..a.scopes[top].vars.len() { a.scopes[top].vars[n].is_hidden = true }
+            plan.set = .Some(sets_of(mut a, db, t, set)?)
+            if c.set_where is .Some(w) { plan.where = .Some(condition(mut a, db, w, "WHERE")?) }
+            a.scopes[top].vars.truncate(t.columns.len())
+        }
+        conflict = .Some(plan)
+    }
+    let out: Vec<Out> = []
+    let sets: Vec<u64> = []
+    let returning = items_of(mut a, db, s.returning, mut out, mut sets)?
+    settle_items(mut a, db, mut returning, mut out)?
+    let _: Option<Scope> = try a.scopes.pop()
+    .Insert { ctes, table: t.oid, rows, source, targets, conflict, rules: rules_of(t), returning, out }
+}
+priv fn hide_dropped(mut a: Ana, t: Table) { let top = a.scopes.len() - 1; for n in 0..t.columns.len() { if t.columns[n].is_dropped { a.scopes[top].vars[n].name = "\0"; a.scopes[top].vars[n].is_hidden = true; a.scopes[top].vars[n].table = "\0" } } }
+priv fn settle_items(mut a: Ana, db: Db, mut items: Vec<Ex>, mut out: Vec<Out>) fails { Stop } {
+    for i in 0..items.len() { if out[i].ty == UNKNOWN { items[i] = coerce(mut a, db, Typed { ex: items[i].clone(), ty: UNKNOWN }, TEXT, -1, .Implicit, 0)?; out[i].ty = TEXT } }
+}
+
+/// The unique indexes that `ON CONFLICT` is about, all of them if it names none.
+priv fn arbiters(mut a: Ana, db: Db, t: Table, c: Conflict) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = []
+    if c.constraint != "" {
+        for i in 0..t.indexes.len() { if t.indexes[i].name == c.constraint { out.push(i) } }
+        if out.is_empty() { fail oops("42704", "constraint \"${c.constraint}\" for table \"${t.name}\" does not exist") }
+        return out
+    }
+    if c.columns.is_empty() {
+        if c.set is .Some(_) { fail oops("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name") }
+        for i in 0..t.indexes.len() { if t.indexes[i].is_unique { out.push(i) } }
+        return out
+    }
+    let keys: Vec<Ex> = []
+    for e in c.columns { let o = analyze(mut a, db, e)?; keys.push(o.ex) }
+    let where: Option<Ex> = match c.where { .Some(w) => .Some(condition(mut a, db, w, "WHERE")?), .None => .None }
+    for i in 0..t.indexes.len() {
+        let x = t.indexes[i]
+        if !x.is_unique || x.keys.len() != keys.len() { continue }
+        let has_all = true
+        for k in keys { if !x.keys.contains(k) { has_all = false } }
+        if has_all && (x.where is .None || x.where == where) { out.push(i) }
+    }
+    if out.is_empty() { fail oops("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
+    out
+}
+
+priv fn sets_of(mut a: Ana, db: Db, t: Table, sets: [SetBy]) -> Vec<(u64, Ex)> fails { Stop } {
+    let out: Vec<(u64, Ex)> = []
+    for s in sets {
+        let values: Vec<Ast> = if s.columns.len() == 1 { [s.it.clone()] } else if s.it is .Row(items) { items.clone() } else {
+            // One query for each of the columns.
+            let .Scalar { query, at } = s.it else { fail oops("0A000", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression") }
+            let parts: Vec<Ast> = []
+            if query.body is .Core(c) { if c.items.len() != s.columns.len() { fail oops("42601", "number of columns does not match number of values") }; for i in c.items { let one = query.clone(); one.body = .Core(Core { items: [i.clone()], ..c.clone() }); parts.push(.Scalar { query: one, at }) } } else { fail oops("0A000", "this query in SET is not supported here") }
+            parts
+        }
+        if values.len() != s.columns.len() { fail oops("42601", "number of columns does not match number of values") }
+        for i in 0..values.len() {
+            let n = column_at(t, s.columns[i])?
+            for (m, _) in out { if m == n { fail oops("42601", "multiple assignments to same column \"${s.columns[i]}\"") } }
+            if values[i] is .Default { out.push((n, t.columns[n].default.clone() ?? .Const(.Null))); continue }
+            if t.columns[n].is_generated || t.columns[n].identity == .Some(true) { fail oops("428C9", "column \"${s.columns[i]}\" can only be updated to DEFAULT") }
+            let v = analyze(mut a, db, values[i])?
+            out.push((n, assign(mut a, db, v, t.columns[n])?))
+        }
+    }
+    out
+}
+
+priv struct Target { table: u64, source: Source, layout: Layout }
+priv fn target(mut a: Ana, db: Db, table: Named, alias: str, more: [From]) -> Target fails { Stop } {
+    let i = writable(db, a.xid, table)?
+    a.scopes.push(new_scope())
+    let layout = Layout { width: 0, leaves: 0, tables: [] }
+    let source = source_of(mut a, db, .Table { name: table.clone(), alias: alias.clone(), columns: [] }, mut layout, [], false)?
+    for f in more {
+        let (from, leaf) = (layout.width, layout.leaves)
+        let next = source_of(mut a, db, f, mut layout, [], false)?
+        source = .Join { kind: .Inner, left: source, right: next, on: .None, left_from: 0, right_from: from, right_to: layout.width, leaf_from: leaf, leaf_to: layout.leaves }
+    }
+    Target { table: i, source, layout }
+}
+priv fn change_plan(mut a: Ana, db: Db, move t: Target, ctes: Vec<CtePlan>, set: Option<Vec<(u64, Ex)>>, where: Option<Ast>, returning: [Item]) -> Action fails { Stop } {
+    let filter: Option<Ex> = match where { .Some(w) => .Some(condition(mut a, db, w, "WHERE")?), .None => .None }
+    if filter is .Some(w) { push_filters(mut t.source, w) }
+    let out: Vec<Out> = []
+    let sets: Vec<u64> = []
+    let items = items_of(mut a, db, returning, mut out, mut sets)?
+    settle_items(mut a, db, mut items, mut out)?
+    let _: Option<Scope> = try a.scopes.pop()
+    let table = db.tables[t.table]
+    .Change { ctes: ctes.clone(), table: table.oid, width: t.layout.width, leaves: t.layout.leaves, source: t.source.clone(), where: filter, set: set.clone(), rules: rules_of(table), returning: items, out }
+}
+priv fn update(mut a: Ana, db: Db, s: Update) -> Action fails { Stop } {
+    let ctes = ctes_of(mut a, db, s.with, false)?
+    let t = target(mut a, db, s.table, s.alias, s.from)?
+    let set = sets_of(mut a, db, db.tables[t.table], s.set)?
+    change_plan(mut a, db, move t, ctes, .Some(set), s.where, s.returning)?
+}
+priv fn delete(mut a: Ana, db: Db, s: Delete) -> Action fails { Stop } {
+    let ctes = ctes_of(mut a, db, s.with, false)?
+    let t = target(mut a, db, s.table, s.alias, s.using)?
+    change_plan(mut a, db, move t, ctes, .None, s.where, s.returning)?
+}
+
+/// An expression about one row of a table, as constraints and indexes have it.
+fn row_expression(db: Db, t: Table, e: Ast) -> Typed fails { Stop } {
+    let a = Ana.new(0, [])
+    a.scopes.push(new_scope())
+    let layout = Layout { width: 0, leaves: 0, tables: [] }
+    let _ = add_vars(mut a, mut layout, t.name, table_out(t), [])?
+    hide_dropped(mut a, t)
+    analyze(mut a, db, e)?
+}
+/// A value for a column that needs no row, such as a default.
+fn column_value(db: Db, e: Ast, c: Column) -> Ex fails { Stop } { let a = Ana.new(0, []); let t = analyze(mut a, db, e)?; assign(mut a, db, t, c)? }
+fn row_value(db: Db, t: Table, e: Ast, c: Column, how: How) -> Ex fails { Stop } { let v = row_expression(db, t, e)?; let a = Ana.new(0, []); if how == .Explicit { coerce(mut a, db, v, c.ty, c.mod, how, 0)? } else { assign(mut a, db, v, c)? } }

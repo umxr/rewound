@@ -1,0 +1,233 @@
+/// The tables in which PostgreSQL describes itself: what drivers and migration tools ask for.
+namespace postgres
+
+/// Those of `information_schema` begin with `i.` here.
+priv const SYSTEM: [(str, str); 45] = [
+    ("pg_class", "oid:oid,relname:name,relnamespace:oid,reltype:oid,relowner:oid,relam:oid,reltuples:float4,relhasindex:bool,relpersistence:char,relkind:char,relnatts:int2,relchecks:int2,relrowsecurity:bool,relforcerowsecurity:bool,relispartition:bool,relpartbound:text,reloptions:text[],reltablespace:oid,relreplident:char"),
+    ("pg_namespace", "oid:oid,nspname:name,nspowner:oid,nspacl:text[]"),
+    ("pg_attribute", "attrelid:oid,attname:name,atttypid:oid,attnum:int2,attlen:int2,atttypmod:int4,attnotnull:bool,atthasdef:bool,attisdropped:bool,attidentity:char,attgenerated:char,attndims:int4,attcollation:oid,attislocal:bool,attoptions:text[]"),
+    ("pg_attrdef", "oid:oid,adrelid:oid,adnum:int2,adbin:text"),
+    ("pg_type", "oid:oid,typname:name,typnamespace:oid,typowner:oid,typlen:int2,typbyval:bool,typtype:char,typcategory:char,typisdefined:bool,typdelim:char,typrelid:oid,typelem:oid,typarray:oid,typnotnull:bool,typbasetype:oid,typtypmod:int4,typndims:int4,typcollation:oid,typinput:text,typreceive:text"),
+    ("pg_enum", "oid:oid,enumtypid:oid,enumsortorder:float4,enumlabel:name"),
+    ("pg_index", "indexrelid:oid,indrelid:oid,indnatts:int2,indnkeyatts:int2,indisunique:bool,indisprimary:bool,indisvalid:bool,indisready:bool,indislive:bool,indimmediate:bool,indisexclusion:bool,indkey:int2[],indoption:int2[],indclass:int4[],indexprs:text,indpred:text,indnullsnotdistinct:bool"),
+    ("pg_constraint", "oid:oid,conname:name,connamespace:oid,contype:char,condeferrable:bool,condeferred:bool,convalidated:bool,conrelid:oid,conindid:oid,confrelid:oid,confupdtype:char,confdeltype:char,confmatchtype:char,conkey:int2[],confkey:int2[],conbin:text"),
+    ("pg_tables", "schemaname:name,tablename:name,tableowner:name,tablespace:name,hasindexes:bool,hasrules:bool,hastriggers:bool,rowsecurity:bool"),
+    ("pg_views", "schemaname:name,viewname:name,viewowner:name,definition:text"),
+    ("pg_matviews", "schemaname:name,matviewname:name,definition:text"),
+    ("pg_indexes", "schemaname:name,tablename:name,indexname:name,tablespace:name,indexdef:text"),
+    ("pg_sequences", "schemaname:name,sequencename:name,sequenceowner:name,data_type:text,start_value:int8,min_value:int8,max_value:int8,increment_by:int8,cycle:bool,cache_size:int8,last_value:int8"),
+    ("pg_sequence", "seqrelid:oid,seqtypid:oid,seqstart:int8,seqincrement:int8,seqmax:int8,seqmin:int8,seqcache:int8,seqcycle:bool"),
+    ("pg_database", "oid:oid,datname:name,datdba:oid,encoding:int4,datcollate:name,datctype:name,datistemplate:bool,datallowconn:bool,datacl:text[]"),
+    ("pg_roles", "oid:oid,rolname:name,rolsuper:bool,rolinherit:bool,rolcreaterole:bool,rolcreatedb:bool,rolcanlogin:bool,rolreplication:bool,rolbypassrls:bool"),
+    ("pg_user", "usename:name,usesysid:oid,usecreatedb:bool,usesuper:bool"),
+    ("pg_settings", "name:text,setting:text,unit:text,category:text,short_desc:text"),
+    ("pg_locks", "locktype:text,database:oid,relation:oid,transactionid:int8,pid:int4,mode:text,granted:bool"),
+    ("pg_stat_activity", "datid:oid,datname:name,pid:int4,usename:name,application_name:text,state:text,query:text,wait_event_type:text,wait_event:text,xact_start:timestamptz,query_start:timestamptz,backend_type:text"),
+    ("pg_am", "oid:oid,amname:name,amtype:char"), ("pg_extension", "oid:oid,extname:name,extversion:text,extnamespace:oid"), ("pg_available_extensions", "name:name,default_version:text,installed_version:text,comment:text"),
+    ("pg_description", "objoid:oid,classoid:oid,objsubid:int4,description:text"), ("pg_proc", "oid:oid,proname:name,pronamespace:oid,prokind:char,prorettype:oid,prosrc:text"), ("pg_trigger", "oid:oid,tgrelid:oid,tgname:name,tgisinternal:bool,tgenabled:char"),
+    ("pg_collation", "oid:oid,collname:name,collnamespace:oid"), ("pg_range", "rngtypid:oid,rngsubtype:oid,rngmultitypid:oid"), ("pg_inherits", "inhrelid:oid,inhparent:oid,inhseqno:int4"), ("pg_policy", "oid:oid,polname:name,polrelid:oid"),
+    ("pg_policies", "schemaname:name,tablename:name,policyname:name,permissive:text,roles:text[],cmd:text,qual:text,with_check:text"), ("pg_depend", "classid:oid,objid:oid,objsubid:int4,refclassid:oid,refobjid:oid,refobjsubid:int4,deptype:char"), ("pg_opclass", "oid:oid,opcname:name,opcdefault:bool"), ("pg_partitioned_table", "partrelid:oid,partstrat:char"),
+    ("i.tables", "table_catalog:name,table_schema:name,table_name:name,table_type:varchar,is_insertable_into:varchar"),
+    ("i.columns", "table_catalog:name,table_schema:name,table_name:name,column_name:name,ordinal_position:int4,column_default:varchar,is_nullable:varchar,data_type:varchar,character_maximum_length:int4,character_octet_length:int4,numeric_precision:int4,numeric_precision_radix:int4,numeric_scale:int4,datetime_precision:int4,interval_type:varchar,collation_name:name,udt_catalog:name,udt_schema:name,udt_name:name,is_identity:varchar,identity_generation:varchar,is_generated:varchar,generation_expression:varchar,is_updatable:varchar"),
+    ("i.schemata", "catalog_name:name,schema_name:name,schema_owner:name"),
+    ("i.table_constraints", "constraint_catalog:name,constraint_schema:name,constraint_name:name,table_catalog:name,table_schema:name,table_name:name,constraint_type:varchar,is_deferrable:varchar,initially_deferred:varchar"),
+    ("i.key_column_usage", "constraint_catalog:name,constraint_schema:name,constraint_name:name,table_catalog:name,table_schema:name,table_name:name,column_name:name,ordinal_position:int4,position_in_unique_constraint:int4"),
+    ("i.constraint_column_usage", "table_catalog:name,table_schema:name,table_name:name,column_name:name,constraint_catalog:name,constraint_schema:name,constraint_name:name"),
+    ("i.referential_constraints", "constraint_catalog:name,constraint_schema:name,constraint_name:name,unique_constraint_catalog:name,unique_constraint_schema:name,unique_constraint_name:name,match_option:varchar,update_rule:varchar,delete_rule:varchar"),
+    ("i.check_constraints", "constraint_catalog:name,constraint_schema:name,constraint_name:name,check_clause:varchar"),
+    ("i.sequences", "sequence_catalog:name,sequence_schema:name,sequence_name:name,data_type:varchar,start_value:varchar,increment:varchar"),
+    ("i.views", "table_catalog:name,table_schema:name,table_name:name,view_definition:varchar"), ("i.routines", "routine_catalog:name,routine_schema:name,routine_name:name,routine_type:varchar"),
+]
+priv const PUBLIC: i64 = 2200
+priv const PG_CATALOG: i64 = 11
+
+fn system_columns(schema: str, name: str) -> Option<Vec<Out>> {
+    if schema != "" && schema != "pg_catalog" && schema != "information_schema" { return .None }
+    let full = if schema == "information_schema" { "i.${name}" } else { name.clone() }
+    for s in SYSTEM {
+        if s.0 != full { continue }
+        let out: Vec<Out> = []
+        for c in s.1.split(",") { let parts = c.split(":"); out.push(Out { name: parts[0].clone(), ty: match parts[1] { "text[]" => 1009, "int2[]" => 1005, "int4[]" => 1007, "char" => CHAR1, _ => builtin_type(parts[1]) ?? TEXT } }) }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn t(s: str) -> Datum { .Text(s.clone()) }
+priv fn n(i: i64) -> Datum { .Int(i) }
+priv fn oid(i: u32) -> Datum { .Int(i.to_i64()) }
+priv fn yes(b: bool) -> Datum { .Text(if b { "YES" } else { "NO" }) }
+priv fn attnums(columns: Vec<u64>) -> Datum { .List([Datum.Int(if c == NO_COLUMN { 0 } else { c.to_i64() + 1 }) for c in columns]) }
+/// The number of a schema, which is its place.
+priv fn schema_oid(db: Db, name: str) -> i64 { if name == "public" { PUBLIC } else if name == "pg_catalog" { PG_CATALOG } else { 100_000 + (db.schemas.find_index({ s => s == name }) ?? 0).to_i64() } }
+priv fn rule_letter(r: OnRef) -> str { match r { .Nothing => "a", .Restrict => "r", .Cascade => "c", .SetNull => "n", .SetDefault => "d" } }
+fn rule_text(r: OnRef) -> str { match r { .Nothing => "NO ACTION", .Restrict => "RESTRICT", .Cascade => "CASCADE", .SetNull => "SET NULL", .SetDefault => "SET DEFAULT" } }
+/// Each constraint needs a number: that of its table, and its place in it.
+priv fn constraint_oid(db: Db, table: u64, place: u64) -> u32 { 1_000_000 + table.to_u32() * 1000 + place.to_u32() }
+
+pub struct ConRow { oid: u32, table: u64, name: str, kind: str, columns: Vec<u64>, index: Option<u64>, foreign: Option<u64>, check: Option<u64> }
+fn constraints_of(db: Db, i: u64) -> Vec<ConRow> {
+    let out: Vec<ConRow> = []
+    let table = db.tables[i]
+    for k in 0..table.indexes.len() { let x = table.indexes[k]; if x.is_constraint { out.push(ConRow { oid: constraint_oid(db, i, out.len()), table: i, name: x.name.clone(), kind: if x.is_primary { "p" } else { "u" }, columns: x.columns.clone(), index: .Some(k), foreign: .None, check: .None }) } }
+    for k in 0..table.foreigns.len() { let f = table.foreigns[k]; out.push(ConRow { oid: constraint_oid(db, i, out.len()), table: i, name: f.name.clone(), kind: "f", columns: f.columns.clone(), index: .None, foreign: .Some(k), check: .None }) }
+    for k in 0..table.checks.len() { let c = table.checks[k]; let used: Vec<u64> = []; columns_in(c.it, mut used); out.push(ConRow { oid: constraint_oid(db, i, out.len()), table: i, name: c.name.clone(), kind: "c", columns: used, index: .None, foreign: .None, check: .Some(k) }) }
+    out
+}
+fn columns_in(e: Ex, mut out: Vec<u64>) {
+    if e is .Col { up: 0, at } { if !out.contains(at) { out.push(at) } }
+    each_part(e) { p => columns_in(p, mut out) }
+}
+priv fn names_text(t: Table, columns: [u64]) -> str { std.text.join([quote_ident(t.columns[c].name) for c in columns], ", ") }
+fn constraint_text(db: Db, number: u32) -> str {
+    for i in 0..db.tables.len() {
+        if db.tables[i].is_dropped { continue }
+        for c in constraints_of(db, i) {
+            if c.oid != number { continue }
+            let table = db.tables[i]
+            if c.foreign is .Some(k) {
+                let f = table.foreigns[k]
+                let other = db.tables[table_at(db, f.table) ?? 0]
+                return "FOREIGN KEY (${names_text(table, f.columns)}) REFERENCES ${quote_ident(other.name)}(${names_text(other, f.others)})${if f.on_update == .Nothing { "" } else { " ON UPDATE ${rule_text(f.on_update)}" }}${if f.on_delete == .Nothing { "" } else { " ON DELETE ${rule_text(f.on_delete)}" }}${if f.is_deferred { " DEFERRABLE INITIALLY DEFERRED" } else { "" }}"
+            }
+            if c.check is .Some(k) { return "CHECK (${table.checks[k].text})" }
+            return "${if c.kind == "p" { "PRIMARY KEY" } else { "UNIQUE" }} (${names_text(table, c.columns)})"
+        }
+    }
+    ""
+}
+/// An expression as SQL, as far as keys of indexes need it.
+fn ex_text(db: Db, t: Table, e: Ex) -> str {
+    match e {
+        .Col { at, .. } => quote_ident(t.columns[at].name), .Const(d) => match d { .Text(s) => "${quote_literal(s)}::text", _ => d.to_text(TEXT) },
+        .Call { name, args, .. } => "${name}(${std.text.join([ex_text(db, t, i) for i in args], ", ")})", .Cast { it, to, .. } => "(${ex_text(db, t, it)})::${type_text(db, to)}",
+        .Math { op, left, right, .. } => { let mark = ""; mark.push_byte(op); "(${ex_text(db, t, left)} ${mark} ${ex_text(db, t, right)})" }
+        .Coalesce(items) => "COALESCE(${std.text.join([ex_text(db, t, i) for i in items], ", ")})", _ => "expression",
+    }
+}
+fn index_text(db: Db, number: u32) -> str {
+    for table in db.tables { if !table.is_dropped { for i in table.indexes { if i.oid == number {
+        let keys = [ex_text(db, table, k) for k in i.keys]
+        return "CREATE ${if i.is_unique { "UNIQUE " } else { "" }}INDEX ${quote_ident(i.name)} ON ${quote_ident(table.schema)}.${quote_ident(table.name)} USING btree (${std.text.join(keys, ", ")})"
+    } } } }
+    ""
+}
+
+priv fn type_row(number: u32, name: str, schema: i64, size: i64, kind: str, category: str, item: u32, list: u32) -> Vec<Datum> {
+    [oid(number), t(name), n(schema), n(10), n(size), .Bool(size > 0 && size <= 8), t(kind), t(category), .Bool(true), t(","), n(0), oid(item), oid(list), .Bool(false), n(0), n(-1), n(0), n(0), t("${name}in"), t("${name}recv")]
+}
+priv fn type_rows(db: Db) -> Vec<Vec<Datum>> {
+    let out: Vec<Vec<Datum>> = []
+    for y in TYPES {
+        let category = match y.2 { BOOL => "B", INT2 | INT4 | INT8 | FLOAT4 | FLOAT8 | NUMERIC | OID | REGCLASS | REGTYPE => "N", TEXT | VARCHAR | BPCHAR | NAME => "S", DATE | TIME | TIMESTAMP | TIMESTAMPTZ => "D", INTERVAL => "T", INET => "I", UNKNOWN => "X", RECORD | VOID | 2283 | 2277 => "P", _ => "U" }
+        out.push(type_row(y.2, y.1, PG_CATALOG, y.4, if category == "P" { "p" } else { "b" }, category, 0, y.3))
+        if y.3 != 0 { out.push(type_row(y.3, "_${y.1}", PG_CATALOG, -1, "b", "A", y.2, 0)) }
+    }
+    for e in db.enums {
+        if e.is_dropped { continue }
+        out.push(type_row(e.oid, e.name, schema_oid(db, e.schema), 4, "e", "E", 0, e.oid + 1))
+        out.push(type_row(e.oid + 1, "_${e.name}", schema_oid(db, e.schema), -1, "b", "A", e.oid, 0))
+    }
+    out
+}
+
+priv fn class_row(db: Db, table: Table, number: u32, called: str, kind: str, count: u64) -> Vec<Datum> {
+    [oid(number), t(called), n(schema_oid(db, table.schema)), n(0), n(10), n(if kind == "i" { 403 } else { 2 }), .Float(table.versions.len().to_f64()), .Bool(!table.indexes.is_empty()), t("p"), t(kind), n(count.to_i64()), n(table.checks.len().to_i64()), .Bool(false), .Bool(false), .Bool(false), .Null, .Null, n(0), t("d")]
+}
+/// The tables that a transaction sees.
+priv fn seen(db: Db, xid: u64) -> Vec<u64> { [i for i in 0..db.tables.len() if !db.tables[i].is_dropped && (db.tables[i].made_by == 0 || db.tables[i].made_by == xid) && (db.tables[i].dropped_by == 0 || db.tables[i].dropped_by != xid)] }
+priv fn udt_name(db: Db, ty: u32) -> str { let item = item_type(ty); if item != 0 { return "_${udt_name(db, item)}" }; for y in TYPES { if y.2 == ty { return y.1.clone() } }; type_text(db, ty) }
+
+fn system_rows(db: Db, xid: u64, name: str) -> Vec<Vec<Datum>> {
+    let rows = plain_rows(db, xid, name)
+    let out = system_columns(if name.starts_with("i.") { "information_schema" } else { "" }, if name.starts_with("i.") { name[2..name.len()].clone() } else { name.clone() }) ?? []
+    // A `"char"` is a number inside.
+    for c in 0..out.len() { if out[c].ty == CHAR1 { for r in 0..rows.len() { let made: Option<Datum> = match rows[r][c] { .Text(s) => .Some(.Int(if s.is_empty() { 0 } else { s.byte(0).to_i64() })), _ => .None }; if made is .Some(m) { rows[r][c] = m.clone() } } } }
+    rows
+}
+priv fn plain_rows(db: Db, xid: u64, name: str) -> Vec<Vec<Datum>> {
+    let out: Vec<Vec<Datum>> = []
+    let tables = seen(db, xid)
+    let base = db.database
+    match name {
+        "pg_class" => {
+            for i in tables {
+                let table = db.tables[i]
+                let kind = if table.view is .Some(_) { "v" } else { "r" }
+                out.push(class_row(db, table, table.oid, table.name, kind, table.columns.len()))
+                for x in table.indexes { out.push(class_row(db, table, x.oid, x.name, "i", x.columns.len())) }
+            }
+            for s in db.sequences { if !s.is_dropped { out.push([oid(s.oid), t(s.name), n(schema_oid(db, s.schema)), n(0), n(10), n(0), .Float(1.0), .Bool(false), t("p"), t("S"), n(3), n(0), .Bool(false), .Bool(false), .Bool(false), .Null, .Null, n(0), t("n")]) } }
+        }
+        "pg_namespace" => { out.push([n(PG_CATALOG), t("pg_catalog"), n(10), .Null]); out.push([n(13_000), t("information_schema"), n(10), .Null]); for s in db.schemas { out.push([n(schema_oid(db, s)), t(s), n(10), .Null]) } }
+        "pg_attribute" => for i in tables {
+            let table = db.tables[i]
+            for c in 0..table.columns.len() { let k = table.columns[c]; out.push([oid(table.oid), t(k.name), oid(k.ty), n(c.to_i64() + 1), n(type_size(k.ty)), n(k.mod), .Bool(k.is_required), .Bool(k.default is .Some(_)), .Bool(k.is_dropped), t(match k.identity { .Some(always) => if always { "a" } else { "d" }, .None => "" }), t(if k.is_generated { "s" } else { "" }), n(if item_type(k.ty) != 0 { 1 } else { 0 }), n(0), .Bool(true), .Null]) }
+            for x in table.indexes { for c in 0..x.columns.len() { let is_plain = x.columns[c] != NO_COLUMN; out.push([oid(x.oid), t(if is_plain { table.columns[x.columns[c]].name.clone() } else { "expr" }), oid(if is_plain { table.columns[x.columns[c]].ty } else { TEXT }), n(c.to_i64() + 1), n(-1), n(-1), .Bool(false), .Bool(false), .Bool(false), t(""), t(""), n(0), n(0), .Bool(true), .Null]) } }
+        },
+        "pg_attrdef" => for i in tables { for c in 0..db.tables[i].columns.len() { let k = db.tables[i].columns[c]; if k.default is .Some(_) && !k.is_dropped && k.identity is .None { out.push([n(2_000_000 + i.to_i64() * 1000 + c.to_i64()), oid(db.tables[i].oid), n(c.to_i64() + 1), t(k.default_text)]) } } },
+        "pg_type" => return type_rows(db),
+        "pg_enum" => for e in db.enums { if !e.is_dropped { for i in 0..e.labels.len() { out.push([n(e.oid.to_i64() * 1000 + i.to_i64()), oid(e.oid), .Float((i + 1).to_f64()), t(e.labels[i])]) } } },
+        "pg_index" => for i in tables { for x in db.tables[i].indexes {
+            let count = n(x.columns.len().to_i64())
+            let zeros: Datum = .List([Datum.Int(0) for _ in x.columns])
+            out.push([oid(x.oid), oid(db.tables[i].oid), count.clone(), count, .Bool(x.is_unique), .Bool(x.is_primary), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(false), attnums(x.columns), zeros.clone(), zeros, if x.columns.contains(NO_COLUMN) { t("expression") } else { .Null }, if x.where is .Some(_) { t("predicate") } else { .Null }, .Bool(x.nulls_are_equal)])
+        } },
+        "pg_constraint" => for i in tables { for c in constraints_of(db, i) {
+            let (other, update, delete, others, deferred): (Datum, str, str, Datum, bool) = match c.foreign { .Some(k) => { let f = db.tables[i].foreigns[k]; (oid(f.table), rule_letter(f.on_update), rule_letter(f.on_delete), attnums(f.others), f.is_deferred) }, .None => (n(0), " ", " ", .Null, false) }
+            out.push([oid(c.oid), t(c.name), n(schema_oid(db, db.tables[i].schema)), t(c.kind), .Bool(deferred), .Bool(deferred), .Bool(true), oid(db.tables[i].oid), match c.index { .Some(k) => oid(db.tables[i].indexes[k].oid), .None => n(0) }, other, t(update), t(delete), t("s"), attnums(c.columns), others, match c.check { .Some(k) => t(db.tables[i].checks[k].text), .None => .Null }])
+        } },
+        "pg_tables" => for i in tables { let table = db.tables[i]; if table.view is .None { out.push([t(table.schema), t(table.name), t("postgres"), .Null, .Bool(!table.indexes.is_empty()), .Bool(false), .Bool(!table.foreigns.is_empty()), .Bool(false)]) } },
+        "pg_views" => for i in tables { let table = db.tables[i]; if table.view is .Some(_) { out.push([t(table.schema), t(table.name), t("postgres"), .Null]) } },
+        "pg_indexes" => for i in tables { for x in db.tables[i].indexes { out.push([t(db.tables[i].schema), t(db.tables[i].name), t(x.name), .Null, t(index_text(db, x.oid))]) } },
+        "pg_sequences" => for s in db.sequences { if !s.is_dropped { out.push([t(s.schema), t(s.name), t("postgres"), t("bigint"), n(s.start), n(1), n(std.i64.MAX), n(s.step), .Bool(false), n(1), if s.is_called { n(s.value) } else { .Null }]) } },
+        "pg_sequence" => for s in db.sequences { if !s.is_dropped { out.push([oid(s.oid), oid(INT8), n(s.start), n(s.step), n(std.i64.MAX), n(1), n(1), .Bool(false)]) } },
+        "pg_database" => out.push([n(5), t(base), n(10), n(6), t("C"), t("C"), .Bool(false), .Bool(true), .Null]),
+        "pg_roles" => out.push([n(10), t("postgres"), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Bool(true)]), "pg_user" => out.push([t("postgres"), n(10), .Bool(true), .Bool(true)]),
+        "pg_settings" => for s in SETTINGS { out.push([t(s.0), t(s.1), .Null, t(""), t("")]) },
+        "pg_locks" => {
+            for l in db.table_locks { out.push([t("relation"), n(5), oid(l.table), .Null, n(pid_of(db, l.xid)), t(MODES[l.mode]), .Bool(true)]) }
+            for l in db.advisory { out.push([t("advisory"), n(5), .Null, .Null, n(db.sessions[l.session].pid.to_i64()), t(if l.is_shared { "ShareLock" } else { "ExclusiveLock" }), .Bool(true)]) }
+            for s in db.sessions { if s.xact.xid != 0 { out.push([t("transactionid"), .Null, .Null, n(s.xact.xid.to_i64()), n(s.pid.to_i64()), t("ExclusiveLock"), .Bool(true)]) }; for w in s.waits_for { out.push([t("transactionid"), .Null, .Null, n(w.to_i64()), n(s.pid.to_i64()), t("ShareLock"), .Bool(false)]) } }
+        }
+        "pg_stat_activity" => for s in db.sessions { if s.is_open {
+            let is_waiting = !s.waits_for.is_empty()
+            out.push([n(5), t(base), n(s.pid.to_i64()), t(s.user), t(s.settings.get_cloned("application_name") ?? ""), t(if s.xact.has_failed { "idle in transaction (aborted)" } else if s.job is .Some(_) || s.is_busy { "active" } else if s.xact.xid != 0 { "idle in transaction" } else { "idle" }), t(s.query), if is_waiting { t("Lock") } else { .Null }, if is_waiting { t("transactionid") } else { .Null }, if s.xact.xid != 0 { n(s.xact.began_us) } else { .Null }, n(s.query_us), t("client backend")])
+        } },
+        "pg_am" => { out.push([n(2), t("heap"), t("t")]); out.push([n(403), t("btree"), t("i")]) }
+        "pg_extension" => out.push([n(13_500), t("plpgsql"), t("1.0"), n(PG_CATALOG)]),
+        "i.tables" => for i in tables { let table = db.tables[i]; let is_view = table.view is .Some(_); out.push([t(base), t(table.schema), t(table.name), t(if is_view { "VIEW" } else { "BASE TABLE" }), yes(!is_view)]) },
+        "i.columns" => for i in tables {
+            let table = db.tables[i]
+            let place: i64 = 0
+            for c in 0..table.columns.len() {
+                let k = table.columns[c]
+                if k.is_dropped { continue }
+                place = c.to_i64() + 1
+                let kind = if item_type(k.ty) != 0 { "ARRAY" } else if k.ty >= FIRST_OWN { "USER-DEFINED" } else { builtin_name(k.ty) }
+                let size: Datum = if (k.ty == VARCHAR || k.ty == BPCHAR) && k.mod > 0 { n(k.mod - 4) } else { .Null }
+                let (precision, scale): (Datum, Datum) = match k.ty { INT2 => (n(16), n(0)), INT4 => (n(32), n(0)), INT8 => (n(64), n(0)), FLOAT4 => (n(24), .Null), FLOAT8 => (n(53), .Null), NUMERIC => if k.mod > 0 { (n((k.mod - 4) >> 16), n((k.mod - 4) & 0xffff)) } else { (.Null, .Null) }, _ => (.Null, .Null) }
+                out.push([t(base), t(table.schema), t(table.name), t(k.name), n(place), if k.default is .Some(_) && k.identity is .None && !k.is_generated { t(k.default_text) } else { .Null }, yes(!k.is_required), t(kind), size, if is_text(k.ty) { n(1_073_741_824) } else { .Null }, precision, match k.ty { INT2 | INT4 | INT8 | FLOAT4 | FLOAT8 => n(2), NUMERIC => n(10), _ => .Null }, scale, match k.ty { DATE => n(0), TIME | TIMESTAMP | TIMESTAMPTZ | INTERVAL => n(if k.mod >= 0 { k.mod } else { 6 }), _ => .Null }, .Null, .Null, t(base), t(if k.ty >= FIRST_OWN { "public" } else { "pg_catalog" }), t(udt_name(db, k.ty)), yes(k.identity is .Some(_)), match k.identity { .Some(always) => t(if always { "ALWAYS" } else { "BY DEFAULT" }), .None => .Null }, t(if k.is_generated { "ALWAYS" } else { "NEVER" }), if k.is_generated { t(k.default_text) } else { .Null }, t("YES")])
+            }
+        },
+        "i.schemata" => { for s in ["pg_catalog", "information_schema"] { out.push([t(base), t(s), t("postgres")]) }; for s in db.schemas { out.push([t(base), t(s), t("postgres")]) } }
+        "i.table_constraints" => for i in tables { let schema = db.tables[i].schema; for c in constraints_of(db, i) { out.push([t(base), t(schema), t(c.name), t(base), t(schema), t(db.tables[i].name), t(match c.kind { "p" => "PRIMARY KEY", "u" => "UNIQUE", "f" => "FOREIGN KEY", _ => "CHECK" }), t("NO"), t("NO")]) } },
+        "i.key_column_usage" => for i in tables { let schema = db.tables[i].schema; for c in constraints_of(db, i) { if c.kind != "c" { for k in 0..c.columns.len() { out.push([t(base), t(schema), t(c.name), t(base), t(schema), t(db.tables[i].name), t(db.tables[i].columns[c.columns[k]].name), n(k.to_i64() + 1), if c.kind == "f" { n(k.to_i64() + 1) } else { .Null }]) } } } },
+        "i.constraint_column_usage" => for i in tables { let schema = db.tables[i].schema; for c in constraints_of(db, i) {
+            let (table, columns): (u64, Vec<u64>) = match c.foreign { .Some(k) => (table_at(db, db.tables[i].foreigns[k].table) ?? 0, db.tables[i].foreigns[k].others.clone()), .None => (i, c.columns.clone()) }
+            for k in columns { out.push([t(base), t(db.tables[table].schema), t(db.tables[table].name), t(db.tables[table].columns[k].name), t(base), t(schema), t(c.name)]) }
+        } },
+        "i.referential_constraints" => for i in tables { let schema = db.tables[i].schema; for f in db.tables[i].foreigns {
+            let key: Datum = .Null
+            if table_at(db, f.table) is .Some(o) { for x in db.tables[o].indexes { if x.is_unique && x.columns == f.others { key = t(x.name) } } }
+            out.push([t(base), t(schema), t(f.name), t(base), t(schema), key, t("NONE"), t(rule_text(f.on_update)), t(rule_text(f.on_delete))])
+        } },
+        "i.check_constraints" => for i in tables { for c in db.tables[i].checks { out.push([t(base), t(db.tables[i].schema), t(c.name), t("(${c.text})")]) } },
+        "i.sequences" => for s in db.sequences { if !s.is_dropped { out.push([t(base), t(s.schema), t(s.name), t("bigint"), t("${s.start}"), t("${s.step}")]) } },
+        "i.views" => for i in tables { let table = db.tables[i]; if table.view is .Some(_) { out.push([t(base), t(table.schema), t(table.name), .Null]) } },
+        _ => {}
+    }
+    out
+}
+pub const MODES: [str; 9] = ["", "AccessShareLock", "RowShareLock", "RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"]
+priv fn pid_of(db: Db, xid: u64) -> i64 { for s in db.sessions { if s.xact.xid == xid { return s.pid.to_i64() } }; 0 }

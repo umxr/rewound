@@ -1,0 +1,434 @@
+/// Values and their types. A type is its number in `pg_type`, as clients know it.
+namespace postgres
+
+pub const BOOL: u32 = 16
+pub const BYTEA: u32 = 17
+pub const CHAR1: u32 = 18
+pub const NAME: u32 = 19
+pub const INT8: u32 = 20
+pub const INT2: u32 = 21
+pub const INT4: u32 = 23
+pub const TEXT: u32 = 25
+pub const OID: u32 = 26
+pub const JSON: u32 = 114
+pub const FLOAT4: u32 = 700
+pub const FLOAT8: u32 = 701
+/// A text between quotes, or a parameter, of which nobody has said yet what it is.
+pub const UNKNOWN: u32 = 705
+pub const INET: u32 = 869
+pub const BPCHAR: u32 = 1042
+pub const VARCHAR: u32 = 1043
+pub const DATE: u32 = 1082
+pub const TIME: u32 = 1083
+pub const TIMESTAMP: u32 = 1114
+pub const TIMESTAMPTZ: u32 = 1184
+pub const INTERVAL: u32 = 1186
+pub const NUMERIC: u32 = 1700
+pub const REGCLASS: u32 = 2205
+pub const REGTYPE: u32 = 2206
+pub const RECORD: u32 = 2249
+pub const VOID: u32 = 2278
+pub const UUID: u32 = 2950
+pub const JSONB: u32 = 3802
+/// The types that a program makes have the numbers from here on: an even number for the type, and the next for lists of it.
+pub const FIRST_OWN: u32 = 16_384
+
+@derive(Eq)
+pub enum Datum {
+    Null,
+    Bool(bool),
+    /// Whole numbers, and what is counted: days, microseconds.
+    Int(i64),
+    Float(f64),
+    Num(Num),
+    /// Also `json`, `uuid` and `inet`.
+    Text(str),
+    Bytes(Vec<u8>),
+    Span(Span),
+    Json(Js),
+    /// A value of an enumerated type, and its place among the others.
+    Label { rank: i64, name: str },
+    List(Vec<Datum>),
+    Row { types: Vec<u32>, names: Vec<str>, values: Vec<Datum> },
+}
+fn Datum.is_null(d: Datum) -> bool { d is .Null }
+
+pub enum Stop {
+    Error(Oops),
+    /// The statement has to wait for another transaction, see `Db.waits`.
+    Wait,
+}
+/// What a client sees of an error.
+pub struct Oops { code: str, message: str, detail: str = "", hint: str = "", at: u64 = 0, table: str = "", column: str = "", constraint: str = "" }
+
+fn oops(code: str, move message: str) -> Stop { .Error(Oops { code: code.clone(), message }) }
+
+/// Name in SQL, short name, type, type of lists, and size in bytes or -1.
+priv const TYPES: [(str, str, u32, u32, i64); 32] = [
+    ("boolean", "bool", 16, 1000, 1), ("bytea", "bytea", 17, 1001, -1), ("\"char\"", "char", 18, 1002, 1), ("name", "name", 19, 1003, 64),
+    ("bigint", "int8", 20, 1016, 8), ("smallint", "int2", 21, 1005, 2), ("integer", "int4", 23, 1007, 4), ("text", "text", 25, 1009, -1), ("oid", "oid", 26, 1028, 4),
+    ("json", "json", 114, 199, -1), ("real", "float4", 700, 1021, 4), ("double precision", "float8", 701, 1022, 8), ("unknown", "unknown", 705, 0, -2),
+    ("inet", "inet", 869, 1041, -1), ("character", "bpchar", 1042, 1014, -1), ("character varying", "varchar", 1043, 1015, -1), ("date", "date", 1082, 1182, 4),
+    ("time without time zone", "time", 1083, 1183, 8), ("timestamp without time zone", "timestamp", 1114, 1115, 8), ("timestamp with time zone", "timestamptz", 1184, 1185, 8),
+    ("interval", "interval", 1186, 1187, 16), ("numeric", "numeric", 1700, 1231, -1), ("regclass", "regclass", 2205, 2210, 4), ("regtype", "regtype", 2206, 2211, 4),
+    ("record", "record", 2249, 2287, -1), ("void", "void", 2278, 0, 4), ("uuid", "uuid", 2950, 2951, 16), ("jsonb", "jsonb", 3802, 3807, -1),
+    ("anyelement", "anyelement", 2283, 0, 4), ("anyarray", "anyarray", 2277, 0, -1), ("oidvector", "oidvector", 30, 1013, -1), ("int2vector", "int2vector", 22, 1006, -1),
+]
+
+/// The type of the items of a list, or 0 for what is no list.
+fn item_type(ty: u32) -> u32 {
+    if ty >= FIRST_OWN { return if ty % 2 == 1 { ty - 1 } else { 0 } }
+    for t in TYPES { if t.3 == ty && ty != 0 { return t.2 } }
+    0
+}
+fn list_type(ty: u32) -> u32 {
+    if ty >= FIRST_OWN { return ty + 1 }
+    for t in TYPES { if t.2 == ty { return t.3 } }
+    0
+}
+fn is_text(ty: u32) -> bool { ty == TEXT || ty == VARCHAR || ty == BPCHAR || ty == NAME || ty == CHAR1 || ty == UNKNOWN }
+fn is_whole(ty: u32) -> bool { ty == INT2 || ty == INT4 || ty == INT8 || ty == OID || ty == REGCLASS || ty == REGTYPE }
+fn is_number(ty: u32) -> bool { ty == INT2 || ty == INT4 || ty == INT8 || ty == NUMERIC || ty == FLOAT4 || ty == FLOAT8 }
+fn is_moment(ty: u32) -> bool { ty == DATE || ty == TIMESTAMP || ty == TIMESTAMPTZ }
+
+/// The name of a type that is not one of the program's own.
+fn builtin_name(ty: u32) -> str {
+    for t in TYPES { if t.2 == ty { return t.0.clone() }; if t.3 == ty && ty != 0 { return "${t.0}[]" } }
+    "???"
+}
+fn type_size(ty: u32) -> i64 { if ty >= FIRST_OWN { return if ty % 2 == 1 { -1 } else { 4 } }; for t in TYPES { if t.2 == ty { return t.4 } }; -1 }
+fn builtin_type(name: str) -> Option<u32> {
+    for t in TYPES { if t.1 == name || t.0 == name { return .Some(t.2) } }
+    match name {
+        "int" => .Some(INT4), "decimal" => .Some(NUMERIC), "float" => .Some(FLOAT8), "char" => .Some(BPCHAR), "string" => .None,
+        "timestamp with time zone" => .Some(TIMESTAMPTZ), "time" => .Some(TIME), "timestamp" => .Some(TIMESTAMP), "cidr" => .Some(INET), "citext" => .Some(TEXT),
+        _ => .None,
+    }
+}
+
+fn float_text(x: f64, is_small: bool) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let shown = if is_small { "${x.to_f32()}" } else { "${x}" }
+    let neg = shown.starts_with("-")
+    let digits = ""
+    let point: i64 = 0
+    let has_point = false
+    let power: i64 = 0
+    for i in (if neg { 1u64 } else { 0u64 })..shown.len() {
+        let b = shown.byte(i)
+        if b == '.' { has_point = true } else if b == 'e' || b == 'E' { power = std.num.parse_i64(shown[i + 1..shown.len()]) ?? 0; break }
+        else { digits.push_byte(b); if !has_point { point += 1 } }
+    }
+    while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..digits.len()].clone(); point -= 1 }
+    while digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let sign = if neg { "-" } else { "" }
+    if digits == "0" { return "${sign}0" }
+    // The place of the point, counted from the first digit that is not 0.
+    let at = point + power
+    let most: i64 = if is_small { 6 } else { 15 }
+    if at < -3 || at > most {
+        let e = at - 1
+        let tail = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "${sign}${digits[0..1]}${tail}e${if e < 0 { "-" } else { "+" }}${pad(e.abs(), 2)}"
+    }
+    if at <= 0 { let zeros = ""; for _ in 0..(-at).to_u64() { zeros.push("0") }; return "${sign}0.${zeros}${digits}" }
+    while digits.len().to_i64() < at { digits.push("0") }
+    if digits.len().to_i64() == at { "${sign}${digits}" } else { "${sign}${digits[0..at.to_u64()]}.${digits[at.to_u64()..digits.len()]}" }
+}
+
+/// As a client gets it in text form.
+fn Datum.to_text(d: Datum, ty: u32) -> str {
+    match d {
+        .Null => "", .Bool(b) => if b { "t" } else { "f" },
+        .Int(n) => match ty {
+            DATE => date_text(n), TIMESTAMP => stamp_text(n, false, " "), TIMESTAMPTZ => stamp_text(n, true, " "), TIME => clock_text(n),
+            CHAR1 => { let s = ""; if n > 0 { s.push_scalar(n.to_u32()) }; s }
+            _ => "${n}",
+        },
+        .Float(x) => float_text(x, ty == FLOAT4), .Num(n) => n.to_text(), .Text(s) => s.clone(), .Bytes(b) => "\\x${std.enc.hex_str(b)}",
+        .Span(s) => s.to_text(), .Json(j) => j.to_text(), .Label { name, .. } => name.clone(),
+        .List(items) => {
+            let of = item_type(ty)
+            if ty == 30 || ty == 22 { return std.text.join([i.to_text(OID) for i in items], " ") }
+            let out = "{"
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                match items[i] {
+                    .Null => out.push("NULL"),
+                    .List(_) => out.push(items[i].to_text(ty)),
+                    _ => push_quoted(mut out, items[i].to_text(of), "{},\"\\", true),
+                }
+            }
+            out.push("}")
+            out
+        }
+        .Row { types, values, .. } => {
+            let out = "("
+            for i in 0..values.len() { if i > 0 { out.push(",") }; if !values[i].is_null() { push_quoted(mut out, values[i].to_text(types[i]), "(),\"\\", false) } }
+            out.push(")")
+            out
+        }
+    }
+}
+/// Quotes only what needs it.
+priv fn push_quoted(mut out: str, s: str, marks: str, is_list: bool) {
+    let needs = s.is_empty() || (is_list && std.text.lower(s) == "null")
+    for i in 0..s.len() { let b = s.byte(i); if b == ' ' || (b >= 9 && b <= 13) || marks.find_byte_from(0, { m => m == b }) is .Some(_) { needs = true } }
+    if !needs { out.push(s); return }
+    out.push("\"")
+    let safe = if is_list { s.replace("\\", "\\\\").replace("\"", "\\\"") } else { s.replace("\\", "\\\\").replace("\"", "\"\"") }
+    out.push(safe)
+    out.push("\"")
+}
+
+priv fn bad_input(ty: u32, s: str) -> Stop { if ty == JSON { return oops("22P02", "invalid input syntax for type json") }; if ty == TIMESTAMP || ty == TIME { return oops("22P02", "invalid input syntax for type ${if ty == TIME { "time" } else { "timestamp" }}: \"${s}\"") }; oops("22P02", "invalid input syntax for type ${builtin_name(ty)}: \"${s}\"") }
+priv fn out_of_range(ty: u32) -> Stop { oops("22003", "${builtin_name(ty)} out of range") }
+
+/// Reads the text form of a value of one of the types that PostgreSQL itself has.
+fn parse_datum(s: str, ty: u32, now_us: i64) -> Datum fails { Stop } {
+    match ty {
+        TEXT | VARCHAR | BPCHAR | NAME | UNKNOWN | INET => .Text(s.clone()),
+        BOOL => {
+            let word = std.text.lower(s.trim())
+            match word {
+                "t" | "true" | "y" | "yes" | "on" | "1" | "tr" | "tru" | "ye" => .Bool(true), "f" | "false" | "n" | "no" | "off" | "0" | "fa" | "fal" | "fals" => .Bool(false),
+                _ => fail bad_input(ty, s),
+            }
+        }
+        INT2 | INT4 | INT8 | OID | REGCLASS | REGTYPE => {
+            let digits = s.trim()
+            if digits.starts_with("+") { digits = digits[1..digits.len()].clone() }
+            let is_whole = digits.len() > 0
+            for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) && !(i == 0 && digits.len() > 1 && digits.byte(0) == '-') { is_whole = false } }
+            if !is_whole { fail bad_input(ty, s) }
+            let far = oops("22003", "value \"${s.trim()}\" is out of range for type ${builtin_name(ty)}")
+            let read: Option<i64> = try std.num.parse_i64(digits)
+            let .Some(n) = read else { fail far }
+            if !fits(n, ty) { fail far }
+            .Int(n)
+        }
+        FLOAT4 | FLOAT8 => {
+            let word = std.text.lower(s.trim())
+            match word { "infinity" | "inf" => return .Float(std.f64.INFINITY), "-infinity" | "-inf" => return .Float(-std.f64.INFINITY), "nan" => return .Float(std.f64.NAN), _ => {} }
+            let read: Option<f64> = try std.num.parse_f64(word)
+            let .Some(x) = read else { fail bad_input(ty, s) }
+            .Float(if ty == FLOAT4 { x.to_f32().to_f64() } else { x })
+        }
+        NUMERIC => match Num.parse(s) { .Some(n) => .Num(n), .None => fail bad_input(ty, s) },
+        BYTEA => {
+            if s.starts_with("\\x") {
+                let bytes: Option<Vec<u8>> = try std.enc.hex_decode_vec(s[2..s.len()])
+                match bytes { .Some(b) => .Bytes(b), .None => fail oops("22023", "invalid hexadecimal data") }
+            } else { .Bytes(std.bytes.of_str(s)) }
+        }
+        JSON => if Js.parse(s) is .Some(_) { .Text(s.clone()) } else { fail bad_input(ty, s) },
+        JSONB => match Js.parse(s) { .Some(j) => .Json(j), .None => fail bad_input(JSON, s) },
+        UUID => {
+            let hex = std.text.lower(s.trim()).replace("-", "").replace("{", "").replace("}", "")
+            if hex.len() != 32 { fail bad_input(ty, s) }
+            for i in 0..32 { if !std.text.is_ascii_hexdigit(hex.byte(i)) { fail bad_input(ty, s) } }
+            .Text(uuid_text(hex))
+        }
+        DATE => .Int(parse_date(s, now_us) catch { e => fail time_error(e, ty, s) }),
+        TIMESTAMP | TIMESTAMPTZ => .Int(parse_stamp(s, now_us, ty == TIMESTAMPTZ) catch { e => fail time_error(e, ty, s) }),
+        TIME => .Int(parse_time(s) catch { e => fail time_error(e, ty, s) }),
+        INTERVAL => match Span.parse(s) { .Some(i) => .Span(i), .None => fail oops("22007", "invalid input syntax for type interval: \"${s}\"") },
+        CHAR1 => .Int(if s.is_empty() { 0 } else { s.byte(0).to_i64() }),
+        _ => {
+            let of = item_type(ty)
+            if of == 0 { fail oops("0A000", "cannot read a value of type ${builtin_name(ty)}") }
+            let items: Vec<Datum> = []
+            let parts = split_list(s)?
+            read_items(parts, of, now_us)?
+        }
+    }
+}
+fn uuid_text(hex: str) -> str { "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" }
+priv fn time_error(e: TimeError, ty: u32, s: str) -> Stop {
+    if e is .Range { oops("22008", "date/time field value out of range: \"${s}\"") } else { oops("22007", "invalid input syntax for type ${if ty == TIMESTAMP { "timestamp" } else { builtin_name(ty) }}: \"${s}\"") }
+}
+fn fits(n: i64, ty: u32) -> bool {
+    match ty { INT2 => n >= -32_768 && n <= 32_767, INT4 => n >= -2_147_483_648 && n <= 2_147_483_647, OID | REGCLASS | REGTYPE => n >= 0 && n <= 4_294_967_295, _ => true }
+}
+
+/// The parts of `{1,2,{3},"a b",NULL}`.
+pub enum Part { Null, Word(str), Parts(Vec<Part>) }
+fn split_list(s: str) -> Part fails { Stop } {
+    let at: u64 = 0
+    let text = s.trim()
+    // `[0:2]={...}` names the first place, which only few programs need.
+    if text.starts_with("[") { if (try text.find("=")) is .Ok(i) { text = text[i + 1..text.len()].clone() } }
+    let out = split_part(text, mut at) ?? fail oops("22P02", "malformed array literal: \"${s}\"")
+    if at != text.len() { fail oops("22P02", "malformed array literal: \"${s}\"") }
+    out
+}
+priv fn split_part(s: str, mut at: u64) -> Option<Part> {
+    if at >= s.len() || s.byte(at) != '{' { return .None }
+    at += 1
+    let parts: Vec<Part> = []
+    while true {
+        while at < s.len() && s.byte(at) == ' ' { at += 1 }
+        if at >= s.len() { return .None }
+        if s.byte(at) == '}' { if parts.is_empty() { break }; return .None }
+        if s.byte(at) == '{' { parts.push(split_part(s, mut at)?) } else {
+            let word = std.bytes.Bytes.new()
+            let is_quoted = s.byte(at) == '"'
+            if is_quoted { at += 1 }
+            while true {
+                if at >= s.len() { return .None }
+                let b = s.byte(at)
+                if is_quoted { if b == '"' { at += 1; break } } else if b == ',' || b == '}' { break }
+                if b == '\\' && at + 1 < s.len() { at += 1 }
+                word.push_byte(s.byte(at))
+                at += 1
+            }
+            let text = word.into_str_lossy()
+            if !is_quoted { text = text.trim() }
+            parts.push(if !is_quoted && std.text.lower(text) == "null" { .Null } else { .Word(text) })
+        }
+        while at < s.len() && s.byte(at) == ' ' { at += 1 }
+        if at >= s.len() { return .None }
+        if s.byte(at) == '}' { break }
+        if s.byte(at) != ',' { return .None }
+        at += 1
+    }
+    at += 1
+    .Some(.Parts(parts))
+}
+priv fn read_items(part: Part, of: u32, now_us: i64) -> Datum fails { Stop } {
+    match part {
+        .Null => .Null, .Word(s) => parse_datum(s, of, now_us)?,
+        .Parts(parts) => { let out: Vec<Datum> = []; for p in parts { out.push(read_items(p, of, now_us)?) }; .List(out) }
+    }
+}
+
+/// Values of the same type in their order. NULL comes after all others, but only lists and rows can have it here.
+fn Datum.compare(a: Datum, b: Datum) -> Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal, (.Null, _) => .Greater, (_, .Null) => .Less,
+        (.Int(x), .Int(y)) => x.cmp(y), (.Bool(x), .Bool(y)) => x.cmp(y), (.Text(x), .Text(y)) => x.cmp(y), (.Num(x), .Num(y)) => x.compare(y),
+        (.Float(x), .Float(y)) => if x < y { .Less } else if x > y { .Greater } else { std.f64.is_nan(x).cmp(std.f64.is_nan(y)) },
+        (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x, y), (.Span(x), .Span(y)) => x.length().cmp(y.length()), (.Json(x), .Json(y)) => x.compare(y),
+        (.Label { rank: x, .. }, .Label { rank: y, .. }) => x.cmp(y),
+        (.List(x), .List(y)) => compare_all(x, y),
+        (.Row { values: x, .. }, .Row { values: y, .. }) => compare_all(x, y),
+        _ => .Equal,
+    }
+}
+priv fn compare_all(x: [Datum], y: [Datum]) -> Ordering {
+    for i in 0..std.num.min(x.len(), y.len()) { let o = x[i].compare(y[i]); if !(o is .Equal) { return o } }
+    x.len().cmp(y.len())
+}
+fn Datum.same(a: Datum, b: Datum) -> bool { a.compare(b) is .Equal }
+
+/// The binary form, for clients that ask for it.
+fn Datum.to_binary(d: Datum, ty: u32, mut out: std.bytes.Bytes) fails { Stop } {
+    match d {
+        .Bool(b) => out.push_byte(if b { 1 } else { 0 }),
+        .Int(n) => match ty {
+            INT2 => out.push_u16_be(n.to_u16()), INT4 | OID | REGCLASS | REGTYPE => out.push_u32_be(n.to_u32()), DATE => out.push_u32_be((n - EPOCH_DAYS).to_u32()),
+            TIMESTAMP | TIMESTAMPTZ => out.push_u64_be((if n == FOREVER || n == NEVER { n } else { n - EPOCH_DAYS * DAY_US }).to_u64()), CHAR1 => out.push_byte(n.to_u8()),
+            _ => out.push_u64_be(n.to_u64()),
+        },
+        .Float(x) => if ty == FLOAT4 { out.push_u32_be(std.f32.to_bits(x.to_f32())) } else { out.push_u64_be(std.f64.to_bits(x)) },
+        .Num(n) => numeric_binary(n, mut out),
+        .Text(s) => if ty == UUID { out.push_bytes(std.enc.hex_decode_vec(s.replace("-", "")) ?? []) } else { out.push_str(s) },
+        .Bytes(b) => out.push_bytes(b),
+        .Span(s) => { out.push_u64_be(s.us.to_u64()); out.push_u32_be(s.days.to_u32()); out.push_u32_be(s.months.to_u32()) }
+        .Json(j) => { out.push_byte(1); out.push_str(j.to_text()) }
+        .Label { name, .. } => out.push_str(name),
+        .List(items) => {
+            let of = item_type(ty)
+            let has_null = false
+            for i in items { if i.is_null() { has_null = true }; if i is .List(_) { fail oops("0A000", "a list of lists has no binary form here") } }
+            out.push_u32_be(if items.is_empty() { 0 } else { 1 })
+            out.push_u32_be(if has_null { 1 } else { 0 })
+            out.push_u32_be(of)
+            if !items.is_empty() { out.push_u32_be(items.len().to_u32()); out.push_u32_be(1) }
+            for i in items { push_field(i, of, mut out)? }
+        }
+        .Row { types, values, .. } => {
+            out.push_u32_be(values.len().to_u32())
+            for i in 0..values.len() { out.push_u32_be(types[i]); push_field(values[i], types[i], mut out)? }
+        }
+        .Null => {}
+    }
+}
+priv fn push_field(d: Datum, ty: u32, mut out: std.bytes.Bytes) fails { Stop } {
+    if d.is_null() { out.push_u32_be(0xffff_ffff); return }
+    let at = out.len()
+    out.push_u32_be(0)
+    d.to_binary(ty, mut out)?
+    out.put_u32_be(at, (out.len() - at - 4).to_u32())
+}
+priv fn numeric_binary(n: Num, mut out: std.bytes.Bytes) {
+    let text = n.to_text().replace("-", "")
+    if n.is_nan { out.push_u32_be(0); out.push_u16_be(0xc000); out.push_u16_be(0); return }
+    let point = text.find(".") ?? text.len()
+    let whole = text[0..point].clone()
+    let part = if point < text.len() { text[point + 1..text.len()].clone() } else { "" }
+    while whole.len() % 4 != 0 { whole = "0${whole}" }
+    while part.len() % 4 != 0 { part.push("0") }
+    let weight = (whole.len() / 4).to_i64() - 1
+    let digits: Vec<u16> = []
+    for side in [whole, part] { for i in 0..side.len() / 4 { digits.push(std.num.parse_u16(side[i * 4..i * 4 + 4]) ?? 0) } }
+    while digits.len() > 0 && digits[0] == 0 { digits.drop_front(1); weight -= 1 }
+    while digits.len() > 0 && digits[digits.len() - 1] == 0 { digits.truncate(digits.len() - 1) }
+    out.push_u16_be(digits.len().to_u16())
+    out.push_u16_be((if digits.is_empty() { 0 } else { weight }).to_u16())
+    out.push_u16_be(if n.neg { 0x4000 } else { 0 })
+    out.push_u16_be(n.scale.to_u16())
+    for d in digits { out.push_u16_be(d) }
+}
+
+fn from_binary(b: [u8], ty: u32) -> Datum fails { Stop } {
+    let r = std.bytes.Reader.new(b)
+    let short = oops("22P03", "incorrect binary data format")
+    match ty {
+        BOOL => .Bool((r.u8() ?? fail short) != 0),
+        INT2 => .Int((r.u16_be() ?? fail short).to_i16().to_i64()), INT4 => .Int((r.u32_be() ?? fail short).to_i32().to_i64()), INT8 | TIME => .Int((r.u64_be() ?? fail short).to_i64()),
+        OID | REGCLASS | REGTYPE => .Int((r.u32_be() ?? fail short).to_i64()), DATE => .Int((r.u32_be() ?? fail short).to_i32().to_i64() + EPOCH_DAYS),
+        TIMESTAMP | TIMESTAMPTZ => .Int((r.u64_be() ?? fail short).to_i64() + EPOCH_DAYS * DAY_US),
+        FLOAT4 => .Float(std.f32.from_bits(r.u32_be() ?? fail short).to_f64()), FLOAT8 => .Float(std.f64.from_bits(r.u64_be() ?? fail short)),
+        BYTEA => .Bytes(b.to_vec()),
+        UUID => { if b.len() != 16 { fail short }; .Text(uuid_text(std.enc.hex_str(b))) }
+        JSONB => { if b.len() == 0 { fail short }; parse_datum(utf8(b[1..b.len()])?, JSONB, 0)? }
+        INTERVAL => { let us = (r.u64_be() ?? fail short).to_i64(); let days = (r.u32_be() ?? fail short).to_i32().to_i64(); .Span(Span { us, days, months: (r.u32_be() ?? fail short).to_i32().to_i64() }) }
+        NUMERIC => {
+            let count = r.u16_be() ?? fail short
+            let weight = (r.u16_be() ?? fail short).to_i16().to_i64()
+            let sign = r.u16_be() ?? fail short
+            let scale = (r.u16_be() ?? fail short).to_i64()
+            if sign == 0xc000 { return .Num(Num.nan()) }
+            let digits = ""
+            for _ in 0..count.to_u64() { digits.push(pad((r.u16_be() ?? fail short).to_i64(), 4)) }
+            if digits.is_empty() { digits = "0" }
+            let n = Num.parse("${if sign == 0x4000 { "-" } else { "" }}${digits}e${(weight + 1 - count.to_i64()) * 4}") ?? fail short
+            .Num(n.round(scale))
+        }
+        _ => {
+            let of = item_type(ty)
+            if of == 0 { return parse_datum(utf8(b)?, ty, 0)? }
+            let dims = r.u32_be() ?? fail short
+            let _ = r.u32_be()
+            let _ = r.u32_be()
+            if dims == 0 { return .List([]) }
+            if dims > 1 { fail oops("0A000", "a list of lists has no binary form here") }
+            let count = r.u32_be() ?? fail short
+            let _ = r.u32_be()
+            let out: Vec<Datum> = []
+            for _ in 0..count {
+                let size = r.u32_be() ?? fail short
+                if size == 0xffff_ffff { out.push(.Null) } else { out.push(from_binary(r.take(size.to_u64()) ?? fail short, of)?) }
+            }
+            .List(out)
+        }
+    }
+}
+fn utf8(b: [u8]) -> str fails { Stop } {
+    let read: Option<str> = try std.text.from_utf8_slice(b)
+    let .Some(s) = read else { fail oops("22021", "invalid byte sequence for encoding \"UTF8\"") }
+    if s.contains("\0") { fail oops("22021", "invalid byte sequence for encoding \"UTF8\": 0x00") }
+    s
+}

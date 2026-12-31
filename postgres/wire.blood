@@ -1,0 +1,786 @@
+/// Sessions: the protocol of PostgreSQL (version 3), statements that wait and go on, and timers.
+///
+/// Nothing here reads a clock or a socket. `receive` takes bytes, `take` gives those for the clients, `due` says when `wake` has to be called.
+namespace postgres
+
+pub enum Phase { Hello, Ready }
+pub struct Session {
+    pid: u32, secret: u32, user: str = "postgres", phase: Phase = .Hello, is_open: bool = true,
+    /// The client has closed its side. What it has sent still runs, as in PostgreSQL.
+    is_left: bool = false,
+    input: Vec<u8> = [], settings: Map<str, str> = Map.new(), sequences: Map<u32, i64> = Map.new(), last_sequence: Option<i64> = .None,
+    prepared: Map<str, Prepared> = Map.new(), portals: Map<str, Portal> = Map.new(),
+    /// After an error, until the next Sync.
+    skips: bool = false,
+    listens: Vec<str> = [], notes: Vec<(u32, str, str)> = [],
+    xact: Xact = Xact {},
+    /// The statement that waits now, and what it waits for: transactions, and the lock on a table that it wants.
+    job: Option<Job> = .None, waits_for: Vec<u64> = [], wants: Option<(u32, u64)> = .None, sleeps_until: Option<i64> = .None,
+    wait_order: u64 = 0, waits_since: i64 = 0, is_checked: bool = false,
+    query: str = "", query_us: i64 = 0, is_busy: bool = false,
+}
+pub enum Ready { Utility, Query(Query), Action(Action) }
+pub struct Prepared { sql: str, it: Option<Statement>, types: Vec<u32>, out: Option<Vec<Out>>, ready: Ready, version: u64 }
+pub struct Portal { it: Prepared, params: Vec<Datum>, formats: Vec<u16>, rest: Vec<Vec<Datum>> = [], tag: str = "", has_run: bool = false }
+pub struct Task { it: Statement, ready: Ready, out: Option<Vec<Out>>, version: u64, types: Vec<u32>, params: Vec<Datum>, run: Option<Run> = .None, is_end: bool = false, is_kept: bool = false }
+pub struct Job { task: Task, after: After, sql: str }
+/// What comes when the statement is done.
+pub enum After { Next { list: Vec<Statement>, at: u64 }, Close(str), Portal { name: str, limit: u64 }, Sync }
+pub struct Answer { tag: str, out: Option<Vec<Out>> = .None, rows: Vec<Vec<Datum>> = [], notices: Vec<Oops> = [] }
+
+pub const DEADLOCK_US: i64 = 1_000_000
+
+/// The settings that can be asked for, and what they are at first.
+pub const SETTINGS: [(str, str); 40] = [
+    ("server_version", VERSION), ("server_version_num", "190000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("datestyle", "ISO, MDY"), ("timezone", "UTC"), ("intervalstyle", "postgres"),
+    ("integer_datetimes", "on"), ("standard_conforming_strings", "on"), ("application_name", ""), ("is_superuser", "on"), ("session_authorization", "postgres"), ("in_hot_standby", "off"),
+    ("default_transaction_read_only", "off"), ("default_transaction_isolation", "read committed"), ("default_transaction_deferrable", "off"), ("transaction_isolation", ""), ("transaction_read_only", ""), ("search_path", "\"$$user\", public"),
+    ("statement_timeout", "0"), ("lock_timeout", "0"), ("idle_in_transaction_session_timeout", "0"), ("idle_session_timeout", "0"), ("deadlock_timeout", "1s"), ("client_min_messages", "notice"), ("extra_float_digits", "1"), ("bytea_output", "hex"), ("row_security", "on"),
+    ("max_connections", "100"), ("max_identifier_length", "63"), ("escape_string_warning", "on"), ("synchronous_commit", "on"), ("work_mem", "4MB"), ("max_parallel_workers_per_gather", "0"), ("enable_seqscan", "on"), ("role", "none"), ("check_function_bodies", "on"), ("xmloption", "content"), ("default_table_access_method", "heap"), ("lc_collate", "C"),
+]
+/// Those that the client hears of, with the spelling that it knows.
+priv const REPORTED: [(str, str); 14] = [("server_version", "server_version"), ("server_encoding", "server_encoding"), ("client_encoding", "client_encoding"), ("datestyle", "DateStyle"), ("timezone", "TimeZone"), ("intervalstyle", "IntervalStyle"), ("integer_datetimes", "integer_datetimes"), ("standard_conforming_strings", "standard_conforming_strings"), ("application_name", "application_name"), ("is_superuser", "is_superuser"), ("session_authorization", "session_authorization"), ("in_hot_standby", "in_hot_standby"), ("default_transaction_read_only", "default_transaction_read_only"), ("search_path", "search_path")]
+
+fn setting(db: Db, session: u64, name: str) -> str {
+    let s = db.sessions[session]
+    if name == "transaction_isolation" { return if s.xact.xid == 0 { setting(db, session, "default_transaction_isolation") } else { match s.xact.isolation { .ReadCommitted => "read committed", .RepeatableRead => "repeatable read", .Serializable => "serializable" } } }
+    if name == "transaction_read_only" { return if s.xact.is_read_only { "on" } else { "off" } }
+    if s.settings.get_cloned(name) is .Some(v) { return v }
+    for d in SETTINGS { if d.0 == name { return d.1.clone() } }
+    ""
+}
+fn is_setting(name: str) -> bool { for d in SETTINGS { if d.0 == name { return true } }; name.contains(".") }
+/// `.None` puts it back to what it was at first.
+fn set_setting(mut db: Db, session: u64, name: str, value: Option<str>, is_local: bool) {
+    let key = std.text.lower(name)
+    if db.sessions[session].xact.xid != 0 { let old = db.sessions[session].settings.get_cloned(key); db.sessions[session].xact.undo.push(.SettingWas { name: if is_local { "\0${key}" } else { key.clone() }, value: old }) }
+    match value { .Some(v) => { db.sessions[session].settings.insert(key.clone(), v.clone()) }, .None => { let _ = db.sessions[session].settings.remove(key) } }
+    for r in REPORTED { if r.0 == key { let now = setting(db, session, key); send_setting(mut db, session, r.1, now) } }
+}
+priv fn shown_setting(db: Db, session: u64, name: str) -> str {
+    if !name.ends_with("_timeout") { return setting(db, session, name) }
+    let ms = time_setting(db, session, name) / 1000
+    if ms == 0 { "0" } else if ms % 3_600_000 == 0 { "${ms / 3_600_000}h" } else if ms % 60_000 == 0 { "${ms / 60_000}min" } else if ms % 1000 == 0 { "${ms / 1000}s" } else { "${ms}ms" }
+}
+/// A time such as `5s` or `100` in microseconds.
+priv fn time_setting(db: Db, session: u64, name: str) -> i64 {
+    let s = setting(db, session, name)
+    let end: u64 = 0
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    let n: i64 = std.num.parse_i64(s[0..end]) ?? 0
+    n * (match s[end..s.len()].trim() { "us" => 1, "s" => 1_000_000, "min" => 60_000_000, "h" => 3_600_000_000, _ => 1000 })
+}
+
+// What goes to the clients.
+
+priv fn put(mut db: Db, session: u64, bytes: std.bytes.Bytes) {
+    if !db.sessions[session].is_open || db.sessions[session].is_left { return }
+    let last = db.out.len()
+    if last > 0 && db.out[last - 1].session == session && !db.out[last - 1].is_end { db.out[last - 1].bytes.push_bytes(bytes); return }
+    db.out.push(Sent { session, bytes: bytes.clone() })
+}
+priv fn send(mut db: Db, session: u64, kind: u8, body: std.bytes.Bytes) {
+    let all = std.bytes.Bytes.new()
+    all.push_byte(kind)
+    all.push_u32_be((body.len() + 4).to_u32())
+    all.push_bytes(body)
+    put(mut db, session, all)
+}
+priv fn push_z(mut b: std.bytes.Bytes, s: str) { b.push_str(s); b.push_byte(0) }
+priv fn send_text(mut db: Db, session: u64, kind: u8, s: str) { let b = std.bytes.Bytes.new(); push_z(mut b, s); send(mut db, session, kind, b) }
+priv fn send_empty(mut db: Db, session: u64, kind: u8) { send(mut db, session, kind, std.bytes.Bytes.new()) }
+priv fn send_setting(mut db: Db, session: u64, name: str, value: str) { let b = std.bytes.Bytes.new(); push_z(mut b, name); push_z(mut b, value); send(mut db, session, 'S', b) }
+priv fn push_field_z(mut b: std.bytes.Bytes, mark: u8, s: str) { if s != "" { b.push_byte(mark); push_z(mut b, s) } }
+priv fn send_oops(mut db: Db, session: u64, kind: u8, severity: str, e: Oops, sql: str) {
+    if db.is_noting && kind == 'E' && db.noted is .None { db.noted = .Some(e.clone()) }
+    let b = std.bytes.Bytes.new()
+    push_field_z(mut b, 'S', severity)
+    push_field_z(mut b, 'V', severity)
+    push_field_z(mut b, 'C', e.code)
+    push_field_z(mut b, 'M', e.message)
+    push_field_z(mut b, 'D', e.detail)
+    push_field_z(mut b, 'H', e.hint)
+    if e.at > 0 && e.at <= sql.len() + 1 { push_field_z(mut b, 'P', "${count_chars(sql[0..e.at - 1]) + 1}") }
+    if e.table != "" { push_field_z(mut b, 's', "public") }
+    push_field_z(mut b, 't', e.table)
+    push_field_z(mut b, 'c', e.column)
+    push_field_z(mut b, 'n', e.constraint)
+    b.push_byte(0)
+    send(mut db, session, kind, b)
+}
+priv fn send_columns(mut db: Db, session: u64, out: [Out], formats: [u16]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(out.len().to_u16())
+    for i in 0..out.len() {
+        let o = out[i]
+        push_z(mut b, o.name)
+        b.push_u32_be(o.table)
+        b.push_u16_be(o.column.to_u16())
+        b.push_u32_be(o.ty)
+        b.push_u16_be(type_size(o.ty).to_u16())
+        b.push_u32_be(o.mod.to_u32())
+        b.push_u16_be(format_at(formats, i))
+    }
+    send(mut db, session, 'T', b)
+}
+priv fn format_at(formats: [u16], i: u64) -> u16 { if formats.len == 0 { 0 } else if formats.len == 1 { formats[0] } else if i < formats.len { formats[i] } else { 0 } }
+priv fn send_row(mut db: Db, session: u64, row: Vec<Datum>, out: [Out], formats: [u16]) fails { Stop } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(out.len.to_u16())
+    for i in 0..out.len {
+        if row[i].is_null() { b.push_u32_be(0xffff_ffff); continue }
+        if format_at(formats, i) == 1 {
+            let v = std.bytes.Bytes.new()
+            row[i].to_binary(out[i].ty, mut v)?
+            b.push_u32_be(v.len().to_u32())
+            b.push_bytes(v)
+        } else { let s = show_value(db, row[i], out[i].ty); b.push_u32_be(s.len().to_u32()); b.push_str(s) }
+    }
+    send(mut db, session, 'D', b)
+}
+priv fn is_idle(s: Session) -> bool { s.xact.xid == 0 && !s.xact.has_failed && s.job is .None && !s.is_busy }
+priv fn send_ready(mut db: Db, session: u64) {
+    db.sessions[session].is_busy = false
+    db.sessions[session].skips = false
+    let x = db.sessions[session].xact
+    let status: u8 = if x.has_failed { 'E' } else if x.xid != 0 { 'T' } else { 'I' }
+    if status == 'I' { send_notes(mut db, session) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(status)
+    send(mut db, session, 'Z', b)
+}
+priv fn send_notes(mut db: Db, session: u64) {
+    let notes = std.mem.replace(mut db.sessions[session].notes, [])
+    for (pid, channel, payload) in notes { let b = std.bytes.Bytes.new(); b.push_u32_be(pid); push_z(mut b, channel); push_z(mut b, payload); send(mut db, session, 'A', b) }
+}
+/// NOTIFY, which others get when their transaction is over.
+fn tell(mut db: Db, session: u64, channel: str, payload: str) {
+    let pid = db.sessions[session].pid
+    for i in 0..db.sessions.len() {
+        if !db.sessions[i].is_open || db.sessions[i].listens.find_index({ l => l == channel }) is .None { continue }
+        db.sessions[i].notes.push((pid, channel.clone(), payload.clone()))
+        if is_idle(db.sessions[i]) { send_notes(mut db, i) }
+    }
+}
+priv fn hang_up(mut db: Db, session: u64) {
+    if !db.sessions[session].is_open { return }
+    abort(mut db, session)
+    db.sessions[session].xact = Xact {}
+    db.advisory.retain({ l => l.session != session })
+    db.is_freed = true
+    if !db.sessions[session].is_left { db.out.push(Sent { session, bytes: std.bytes.Bytes.new(), is_end: true }) }
+    let s = db.sessions[session].clone()
+    db.sessions[session] = Session { pid: s.pid, secret: s.secret, is_open: false }
+}
+
+// Statements.
+
+priv fn plan_of(db: Db, session: u64, it: Statement, types: Vec<u32>) -> Task fails { Stop } {
+    let a = Ana.new(db.sessions[session].xact.xid, types)
+    let ready: Ready = .Utility
+    let out: Option<Vec<Out>> = .None
+    match it {
+        .Select(q) => { let plan = query(mut a, db, q)?; settle(mut a, db, mut plan)?; out = .Some(plan.out.clone()); ready = .Query(plan) }
+        .Insert(_) | .Update(_) | .Delete(_) => { let plan = action(mut a, db, it)?; let made = plan.out(); if !made.is_empty() { out = .Some(made) }; ready = .Action(plan) }
+        .Show(name) => out = .Some([Out { name: name.clone(), ty: TEXT }]),
+        .Execute { name, .. } => { let p = db.sessions[session].prepared.get_cloned(name) ?? fail oops("26000", "prepared statement \"${name}\" does not exist"); out = p.out }
+        _ => {}
+    }
+    for i in 0..a.params.len() { if a.params[i] == 0 { fail oops("42P18", "could not determine data type of parameter $${i + 1}") } }
+    Task { it: it.clone(), ready, out, version: db.version, types: a.params.clone(), params: [] }
+}
+
+/// The transaction for a statement, which is only its own if there is none.
+priv fn need_transaction(mut db: Db, session: u64) { if db.sessions[session].xact.xid == 0 { begin(mut db, session, true) } }
+priv fn new_run(mut db: Db, session: u64, params: Vec<Datum>) -> Run {
+    db.sessions[session].xact.command += 1
+    let isolation = db.sessions[session].xact.isolation
+    let xid = db.sessions[session].xact.xid
+    let snapshot = db.commits
+    if isolation != .ReadCommitted {
+        match db.sessions[session].xact.snapshot { .Some(s) => snapshot = s, .None => {
+            db.sessions[session].xact.snapshot = .Some(snapshot)
+            if isolation == .Serializable { db.serials.push(Serial { xid, began: snapshot }) }
+        } }
+    }
+    Run { session, xid, params: params.clone(), snapshot, command: db.sessions[session].xact.command, isolation, began_us: db.now_us }
+}
+priv fn apply_modes(mut db: Db, session: u64, modes: [(str, str)]) fails { Stop } {
+    for (name, value) in modes {
+        if name == "read_only" { db.sessions[session].xact.is_read_only = value == "on"; continue }
+        if db.sessions[session].xact.snapshot is .Some(_) || db.sessions[session].xact.command > 0 { fail oops("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+        db.sessions[session].xact.isolation = match value { "serializable" => .Serializable, "repeatable read" => .RepeatableRead, _ => .ReadCommitted }
+    }
+}
+priv fn warning(code: str, move message: str) -> Vec<Oops> { [Oops { code: code.clone(), message }] }
+priv fn in_block(db: Db, session: u64, what: str) fails { Stop } { let x = db.sessions[session].xact; if (x.xid == 0 && !x.has_failed) || x.is_implicit { fail oops("25P01", "${what} can only be used in transaction blocks") } }
+
+/// The end of a transaction: checks that were put off can still fail, or wait.
+priv fn end_transaction(mut db: Db, session: u64, mut task: Task) fails { Stop } {
+    let x = match std.mem.replace(mut task.run, .None) { .Some(r) => { r.rewind(); r }, .None => new_run(mut db, session, []) }
+    x.later = db.sessions[session].xact.deferred.clone()
+    let checked: Result<(), Stop> = try check_later(mut db, mut x, true)
+    if checked is .Err(e) { task.run = .Some(x); fail e }
+    check_serial(db, x.xid)?
+    commit(mut db, session)
+}
+
+/// Runs a statement, or runs it again after a wait.
+priv fn perform(mut db: Db, session: u64, mut task: Task) -> Answer fails { Stop } {
+    let x = db.sessions[session].xact.clone()
+    if x.has_failed && !(task.it is .Commit | .Rollback | .RollbackTo(_)) { fail oops("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+    match task.it {
+        .Begin(modes) => {
+            if x.xid != 0 && !x.is_implicit { return Answer { tag: "BEGIN", notices: warning("25001", "there is already a transaction in progress") } }
+            if x.xid == 0 { begin(mut db, session, false) }
+            db.sessions[session].xact.is_implicit = false
+            apply_modes(mut db, session, modes)?
+            return Answer { tag: "BEGIN" }
+        }
+        .Commit => {
+            if x.has_failed { abort(mut db, session); db.sessions[session].xact = Xact {}; return Answer { tag: "ROLLBACK" } }
+            if x.xid == 0 { return Answer { tag: "COMMIT", notices: warning("25P01", "there is no transaction in progress") } }
+            end_transaction(mut db, session, mut task)?
+            return Answer { tag: "COMMIT", notices: if x.is_implicit && !task.is_end { warning("25P01", "there is no transaction in progress") } else { [] } }
+        }
+        .Rollback => {
+            let is_none = (x.xid == 0 && !x.has_failed) || x.is_implicit
+            abort(mut db, session)
+            db.sessions[session].xact = Xact {}
+            return Answer { tag: "ROLLBACK", notices: if is_none { warning("25P01", "there is no transaction in progress") } else { [] } }
+        }
+        .Savepoint(name) => { in_block(db, session, "SAVEPOINT")?; db.sessions[session].xact.marks.push((name.clone(), x.undo.len())); return Answer { tag: "SAVEPOINT" } }
+        .Release(name) => { in_block(db, session, "RELEASE SAVEPOINT")?; let i = mark_at(x, name)?; db.sessions[session].xact.marks.truncate(i); return Answer { tag: "RELEASE" } }
+        .RollbackTo(name) => {
+            in_block(db, session, "ROLLBACK TO SAVEPOINT")?
+            let i = mark_at(x, name)?
+            undo_to(mut db, session, x.marks[i].1)
+            db.sessions[session].xact.marks.truncate(i + 1)
+            db.sessions[session].xact.has_failed = false
+            db.is_freed = true
+            return Answer { tag: "ROLLBACK" }
+        }
+        .SetTransaction(modes) => { if x.xid == 0 { return Answer { tag: "SET", notices: warning("25P01", "SET TRANSACTION can only be used in transaction blocks") } }; apply_modes(mut db, session, modes)?; return Answer { tag: "SET" } }
+        .Set { name, value, is_local } => {
+            let key = std.text.lower(name)
+            if !is_setting(key) { fail oops("42704", "unrecognized configuration parameter \"${name}\"") }
+            if key == "timezone" && !" utc gmt z etc/utc zulu 0 +00 +00:00 default ".contains(" ${std.text.lower(value)} ") { fail oops("0A000", "this world has only the time zone UTC, and not \"${value}\"") }
+            if key == "transaction_isolation" { need_transaction(mut db, session); apply_modes(mut db, session, [("isolation", value.clone())])?; return Answer { tag: "SET" } }
+            need_transaction(mut db, session)
+            set_setting(mut db, session, key, if value == "default" { .None } else { .Some(value.clone()) }, is_local)
+            return Answer { tag: "SET" }
+        }
+        .Reset(name) => { let keys: Vec<str> = if name == "" { db.sessions[session].settings.keys() } else { [std.text.lower(name)] }; for k in keys { set_setting(mut db, session, k, .None, false) }; return Answer { tag: "RESET" } }
+        .Show(name) => { let key = std.text.lower(name); if !is_setting(key) { fail oops("42704", "unrecognized configuration parameter \"${name}\"") }; return Answer { tag: "SHOW", out: task.out.clone(), rows: [[.Text(shown_setting(db, session, key))]] } }
+        .Prepare { name, types, it } => {
+            if db.sessions[session].prepared.contains(name) { fail oops("42P05", "prepared statement \"${name}\" already exists") }
+            let known: Vec<u32> = []
+            for t in types { let (ty, _) = resolve_type(db, t, 0)?; known.push(ty) }
+            let made = plan_of(db, session, it[0], known)?
+            db.sessions[session].prepared.insert(name.clone(), Prepared { sql: "", it: .Some(it[0].clone()), types: made.types, out: made.out, ready: made.ready, version: made.version })
+            return Answer { tag: "PREPARE" }
+        }
+        .Deallocate(name) => { if name == "" { db.sessions[session].prepared = Map.new() } else { if !db.sessions[session].prepared.contains(name) { fail oops("26000", "prepared statement \"${name}\" does not exist") }; let _ = db.sessions[session].prepared.remove(name) }; return Answer { tag: if name == "" { "DEALLOCATE ALL" } else { "DEALLOCATE" } } }
+        .Listen(channel) => { if db.sessions[session].listens.find_index({ l => l == channel }) is .None { db.sessions[session].listens.push(channel.clone()) }; return Answer { tag: "LISTEN" } }
+        .Unlisten(channel) => { if channel == "" { db.sessions[session].listens = [] } else { db.sessions[session].listens.retain({ l => l != channel }) }; return Answer { tag: "UNLISTEN" } }
+        .Notify { channel, payload } => { need_transaction(mut db, session); db.sessions[session].xact.notes.push((channel.clone(), payload.clone())); return Answer { tag: "NOTIFY" } }
+        .Nothing(tag) => return Answer { tag: tag.clone() },
+        _ => {}
+    }
+    need_transaction(mut db, session)
+    let run = match std.mem.replace(mut task.run, .None) { .Some(r) => { r.rewind(); r }, .None => new_run(mut db, session, task.params) }
+    let made: Result<Answer, Stop> = try carry_out(mut db, mut run, mut task)
+    match move made { .Ok(a) => a, .Err(e) => { task.run = .Some(run); fail e } }
+}
+priv fn mark_at(x: Xact, name: str) -> u64 fails { Stop } {
+    let i = x.marks.len()
+    while i > 0 { i -= 1; if x.marks[i].0 == name { return i } }
+    fail oops("3B001", "savepoint \"${name}\" does not exist")
+}
+
+priv fn carry_out(mut db: Db, mut x: Run, mut task: Task) -> Answer fails { Stop } {
+    if task.it is .Execute { name, args } {
+        // The prepared statement takes the place of this one.
+        let p = db.sessions[x.session].prepared.get_cloned(name) ?? fail oops("26000", "prepared statement \"${name}\" does not exist")
+        if args.len() != p.types.len() { fail .Error(Oops { code: "42601", message: "wrong number of parameters for prepared statement \"${name}\"", detail: "Expected ${p.types.len()} parameters but got ${args.len()}." }) }
+        let params: Vec<Datum> = []
+        for i in 0..args.len() {
+            let a = Ana.new(x.xid, [])
+            let t = analyze(mut a, db, args[i])?
+            params.push(eval(mut db, mut x, coerce(mut a, db, t, p.types[i], -1, .Assign, 0)?)?)
+        }
+        x.params = params.clone()
+        x.tape = []
+        x.at = 0
+        task.it = p.it ?? .Nothing("")
+        task.types = p.types
+        task.params = params
+        task.ready = p.ready
+        task.version = p.version
+        task.is_kept = true
+    }
+    if task.version != db.version && x.tape.is_empty() {
+        // A table has changed since the plan was made.
+        let made = plan_of(db, x.session, task.it, task.types)?
+        if task.is_kept { let is_same = match task.out { .Some(old) => match made.out { .Some(now) => old.len() == now.len() && is_alike(old, now), .None => false }, .None => made.out is .None }; if !is_same { fail oops("0A000", "cached plan must not change result type") } }
+        task.ready = made.ready
+        task.out = made.out
+        task.version = made.version
+    }
+    let is_read_only = db.sessions[x.session].xact.is_read_only
+    match task.ready {
+        .Query(q) => {
+            let rows = query_rows(mut db, mut x, q)?
+            check_later(mut db, mut x, false)?
+            Answer { tag: "SELECT ${rows.len()}", out: task.out.clone(), rows, notices: x.notices.clone() }
+        }
+        .Action(a) => {
+            let what = match task.it { .Insert(_) => "INSERT", .Update(_) => "UPDATE", _ => "DELETE" }
+            if is_read_only { fail oops("25006", "cannot execute ${what} in a read-only transaction") }
+            let (rows, count) = action_rows(mut db, mut x, a)?
+            check_later(mut db, mut x, false)?
+            // A write can show that this transaction has to go.
+            if x.isolation == .Serializable { if serial_at(db, x.xid) is .Some(i) { if db.serials[i].is_doomed { fail not_serial("Canceled on identification as a pivot, during write.") } } }
+            Answer { tag: if what == "INSERT" { "INSERT 0 ${count}" } else { "${what} ${count}" }, out: task.out.clone(), rows, notices: x.notices.clone() }
+        }
+        .Utility => {
+            if task.it is .Lock { tables, mode, no_wait } {
+                let level = LOCK_MODES.find_index({ m => m == mode }) ?? fail oops("42601", "syntax error in LOCK TABLE")
+                for t in tables { let i = find_table(db, x.xid, t.schema, t.name) ?? fail no_table(t); lock_table(mut db, mut x, db.tables[i].oid, level + 1, no_wait)? }
+                return Answer { tag: "LOCK TABLE" }
+            }
+            if is_read_only { fail oops("25006", "cannot execute this statement in a read-only transaction") }
+            let tag = define(mut db, mut x, task.it)?
+            check_later(mut db, mut x, false)?
+            Answer { tag, notices: x.notices.clone() }
+        }
+    }
+}
+priv const LOCK_MODES: [str; 8] = ["access share", "row share", "row exclusive", "share update exclusive", "share", "share row exclusive", "exclusive", "access exclusive"]
+priv fn is_alike(a: [Out], b: [Out]) -> bool { for i in 0..a.len { if a[i].name != b[i].name || a[i].ty != b[i].ty || a[i].mod != b[i].mod { return false } }; true }
+
+/// An error ends the transaction, or what came after its last savepoint.
+priv fn give_up(mut db: Db, session: u64) {
+    let (xid, is_implicit) = (db.sessions[session].xact.xid, db.sessions[session].xact.is_implicit)
+    if xid == 0 { return }
+    let mark = db.sessions[session].xact.marks.len()
+    if mark > 0 { let to = db.sessions[session].xact.marks[mark - 1].1; undo_to(mut db, session, to); db.sessions[session].xact.has_failed = true; db.is_freed = true; return }
+    abort(mut db, session)
+    db.sessions[session].xact = Xact { has_failed: !is_implicit }
+}
+
+// Jobs.
+
+priv fn stop_waiting(mut db: Db, session: u64) { db.sessions[session].waits_for = []; db.sessions[session].wants = .None; db.sessions[session].sleeps_until = .None }
+/// Runs a job until it is done or has to wait.
+priv fn work(mut db: Db, session: u64, move job: Job) {
+    db.sessions[session].is_busy = true
+    loop {
+        stop_waiting(mut db, session)
+        let made: Result<Answer, Stop> = try perform(mut db, session, mut job.task)
+        let answer = match move made {
+            .Ok(a) => a,
+            .Err(.Wait) => {
+                if db.sessions[session].wait_order == 0 { db.last_wait += 1; db.sessions[session].wait_order = db.last_wait }
+                db.sessions[session].waits_since = db.now_us
+                db.sessions[session].is_checked = false
+                db.sessions[session].job = .Some(job)
+                return
+            }
+            .Err(.Error(e)) => { fail_job(mut db, session, job, e); return }
+        }
+        db.sessions[session].wait_order = 0
+        for n in answer.notices { send_oops(mut db, session, 'N', if n.code.starts_with("25") { "WARNING" } else { "NOTICE" }, n, "") }
+        match job.after {
+            .Next { list, at } => {
+                if answer.out is .Some(out) {
+                    send_columns(mut db, session, out, [])
+                    let sent: Result<(), Stop> = try send_rows(mut db, session, answer.rows, out, [])
+                    if sent is .Err(.Error(e)) { fail_job(mut db, session, job, e); return }
+                }
+                if at + 1 < list.len() {
+                    send_text(mut db, session, 'C', answer.tag)
+                    let next: Result<Task, Stop> = try plan_unless_failed(db, session, list[at + 1])
+                    match move next { .Ok(t) => job = Job { task: t, after: .Next { list: list.clone(), at: at + 1 }, sql: job.sql.clone() }, .Err(.Error(e)) => { fail_job(mut db, session, job, e); return }, .Err(.Wait) => return }
+                    continue
+                }
+                if db.sessions[session].xact.is_implicit { job = Job { task: end_task(), after: .Close(answer.tag), sql: job.sql.clone() }; continue }
+                send_text(mut db, session, 'C', answer.tag)
+                send_ready(mut db, session)
+            }
+            .Close(tag) => { send_text(mut db, session, 'C', tag); send_ready(mut db, session) }
+            .Sync => send_ready(mut db, session),
+            .Portal { name, limit } => {
+                let p = db.sessions[session].portals.get_cloned(name) ?? return
+                p.has_run = true
+                p.tag = answer.tag
+                p.rest = answer.rows
+                let sent: Result<(), Stop> = try send_portal(mut db, session, name, mut p, limit)
+                if sent is .Err(.Error(e)) { fail_job(mut db, session, job, e); return }
+                db.sessions[session].is_busy = false
+            }
+        }
+        return
+    }
+}
+priv fn end_task() -> Task { Task { it: .Commit, ready: .Utility, out: .None, version: 0, types: [], params: [], is_end: true } }
+/// In a transaction that has failed, nothing else is looked at.
+priv fn plan_unless_failed(db: Db, session: u64, it: Statement) -> Task fails { Stop } {
+    if db.sessions[session].xact.has_failed { return Task { it: it.clone(), ready: .Utility, out: .None, version: db.version, types: [], params: [] } }
+    plan_of(db, session, it, [])?
+}
+priv fn send_rows(mut db: Db, session: u64, rows: Vec<Vec<Datum>>, out: [Out], formats: [u16]) fails { Stop } { for r in rows { send_row(mut db, session, r, out, formats)? } }
+priv fn send_portal(mut db: Db, session: u64, name: str, mut p: Portal, limit: u64) fails { Stop } {
+    let count = if limit == 0 { p.rest.len() } else { std.num.min(limit, p.rest.len()) }
+    if p.it.out is .Some(out) { for i in 0..count { send_row(mut db, session, p.rest[i], out, p.formats)? } }
+    let is_part = limit != 0 && count == limit
+    p.rest = [p.rest[i].clone() for i in count..p.rest.len()]
+    if is_part { send_empty(mut db, session, 's') } else { send_text(mut db, session, 'C', if p.tag.starts_with("SELECT ") { "SELECT ${count}" } else { p.tag.clone() }) }
+    db.sessions[session].portals.insert(name.clone(), p.clone())
+}
+priv fn fail_job(mut db: Db, session: u64, job: Job, e: Oops) {
+    stop_waiting(mut db, session)
+    db.sessions[session].wait_order = 0
+    db.sessions[session].is_busy = false
+    db.sessions[session].job = .None
+    // A COMMIT that fails ends the transaction all the same.
+    if job.task.it is .Commit { abort(mut db, session); db.sessions[session].xact = Xact {} } else { give_up(mut db, session) }
+    send_oops(mut db, session, 'E', "ERROR", e, job.sql)
+    match job.after { .Portal { .. } => db.sessions[session].skips = true, _ => send_ready(mut db, session) }
+}
+priv fn fail_message(mut db: Db, session: u64, e: Stop, sql: str) {
+    give_up(mut db, session)
+    send_oops(mut db, session, 'E', "ERROR", match e { .Error(o) => o.clone(), .Wait => Oops { code: "XX000", message: "a statement waits where it cannot" } }, sql)
+    db.sessions[session].skips = true
+}
+
+// Messages.
+
+priv fn simple_query(mut db: Db, session: u64, sql: str) {
+    db.sessions[session].query = sql.clone()
+    db.sessions[session].query_us = db.now_us
+    let read: Result<Vec<Statement>, Stop> = try parse(sql)
+    let list = match move read { .Ok(l) => l, .Err(e) => { fail_message(mut db, session, e, sql); send_ready(mut db, session); return } }
+    if list.is_empty() { send_empty(mut db, session, 'I'); send_ready(mut db, session); return }
+    let first: Result<Task, Stop> = try plan_unless_failed(db, session, list[0])
+    match move first { .Ok(task) => work(mut db, session, Job { task, after: .Next { list, at: 0 }, sql: sql.clone() }), .Err(e) => { fail_message(mut db, session, e, sql); send_ready(mut db, session) } }
+}
+
+priv fn text_z(mut r: std.bytes.Reader) -> str fails { Stop } { let whole = r.view_of(); let all = whole[r.pos()..whole.len]; let n: u64 = 0; while n < all.len && all[n] != 0 { n += 1 }; if n == all.len { fail oops("08P01", "invalid string in message") }; let text = all[0..n].to_vec(); let _ = r.skip(n + 1); utf8(text)? }
+priv fn word_of(mut r: std.bytes.Reader) -> u64 fails { Stop } { (r.u32_be() ?? fail oops("08P01", "insufficient data left in message")).to_u64() }
+priv fn half_of(mut r: std.bytes.Reader) -> u16 fails { Stop } { r.u16_be() ?? fail oops("08P01", "insufficient data left in message") }
+
+/// The messages of the extended protocol, and what an error in them stops until the next Sync.
+priv fn extended(mut db: Db, session: u64, kind: u8, body: [u8], mut sql: str) fails { Stop } {
+    let r = std.bytes.Reader.new(body)
+    match kind {
+        'P' => {
+            let name = text_z(mut r)?
+            sql = text_z(mut r)?
+            let types: Vec<u32> = []
+            for _ in 0..half_of(mut r)? { let ty = word_of(mut r)?.to_u32(); types.push(if ty == UNKNOWN { 0 } else { ty }) }
+            if name != "" && db.sessions[session].prepared.contains(name) { fail oops("42P05", "prepared statement \"${name}\" already exists") }
+            let list = parse(sql)?
+            if list.len() > 1 { fail oops("42601", "cannot insert multiple commands into a prepared statement") }
+            let p = Prepared { sql: sql.clone(), it: .None, types: [], out: .None, ready: .Utility, version: db.version }
+            if list.len() == 1 {
+                let is_end = list[0] is .Commit | .Rollback | .RollbackTo(_)
+                if db.sessions[session].xact.has_failed && !is_end { fail oops("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+                let t = plan_of(db, session, list[0], types)?
+                p.it = .Some(list[0].clone())
+                p.types = t.types
+                p.out = t.out
+                p.ready = t.ready
+            }
+            db.sessions[session].prepared.insert(name, p)
+            send_empty(mut db, session, '1')
+        }
+        'B' => {
+            let portal = text_z(mut r)?
+            let name = text_z(mut r)?
+            let p = db.sessions[session].prepared.get_cloned(name) ?? fail oops("26000", "prepared statement \"${name}\" does not exist")
+            sql = p.sql.clone()
+            let formats: Vec<u16> = []
+            for _ in 0..half_of(mut r)? { formats.push(half_of(mut r)?) }
+            let count = half_of(mut r)?.to_u64()
+            if count != p.types.len() { fail oops("08P01", "bind message supplies ${count} parameters, but prepared statement \"${name}\" requires ${p.types.len()}") }
+            if db.sessions[session].xact.has_failed && !(p.it is .Some(.Commit | .Rollback | .RollbackTo(_))) { fail oops("25P02", "current transaction is aborted, commands ignored until end of transaction block") }
+            let params: Vec<Datum> = []
+            for i in 0..count {
+                let size = word_of(mut r)?
+                if size == 0xffff_ffff { params.push(.Null); continue }
+                let b = r.take(size) ?? fail oops("08P01", "insufficient data left in message")
+                params.push(if format_at(formats, i) == 1 { from_binary(b, p.types[i])? } else { read_value(db, utf8(b)?, p.types[i])? })
+            }
+            let shown: Vec<u16> = []
+            for _ in 0..half_of(mut r)? { shown.push(half_of(mut r)?) }
+            db.sessions[session].portals.insert(portal, Portal { it: p, params, formats: shown })
+            send_empty(mut db, session, '2')
+        }
+        'D' => {
+            let of = r.u8() ?? 0
+            let name = text_z(mut r)?
+            let (out, formats): (Option<Vec<Out>>, Vec<u16>) = if of == 'S' {
+                let p = db.sessions[session].prepared.get_cloned(name) ?? fail oops("26000", "prepared statement \"${name}\" does not exist")
+                let b = std.bytes.Bytes.new()
+                b.push_u16_be(p.types.len().to_u16())
+                for t in p.types { b.push_u32_be(t) }
+                send(mut db, session, 't', b)
+                (p.out, [])
+            } else { let p = db.sessions[session].portals.get_cloned(name) ?? fail oops("34000", "portal \"${name}\" does not exist"); (p.it.out, p.formats) }
+            match out { .Some(o) => send_columns(mut db, session, o, formats), .None => send_empty(mut db, session, 'n') }
+        }
+        'E' => {
+            let name = text_z(mut r)?
+            let limit = word_of(mut r)?
+            let p = db.sessions[session].portals.get_cloned(name) ?? fail oops("34000", "portal \"${name}\" does not exist")
+            sql = p.it.sql.clone()
+            let it = p.it.it.clone() ?? { send_empty(mut db, session, 'I'); return }
+            if p.has_run {
+                if p.it.out is .None { fail oops("55000", "portal \"${name}\" cannot be run") }
+                send_portal(mut db, session, name, mut p, limit)?
+                return
+            }
+            db.sessions[session].query = sql.clone()
+            db.sessions[session].query_us = db.now_us
+            let task = Task { it, ready: p.it.ready, out: p.it.out, version: p.it.version, types: p.it.types, params: p.params, is_kept: true }
+            work(mut db, session, Job { task, after: .Portal { name, limit }, sql: sql.clone() })
+        }
+        'C' => {
+            let of = r.u8() ?? 0
+            let name = text_z(mut r)?
+            if of == 'S' { let _ = db.sessions[session].prepared.remove(name) } else { let _ = db.sessions[session].portals.remove(name) }
+            send_empty(mut db, session, '3')
+        }
+        'H' => {}
+        _ => fail oops("08P01", "invalid frontend message type ${kind}"),
+    }
+}
+
+priv fn hello(mut db: Db, session: u64, body: [u8]) fails { Stop } {
+    let r = std.bytes.Reader.new(body)
+    let code = word_of(mut r)?
+    // SSL and GSSAPI: neither is here, and the client goes on without.
+    if code == 80_877_103 || code == 80_877_104 { let b = std.bytes.Bytes.new(); b.push_byte('N'); put(mut db, session, b); return }
+    if code == 80_877_102 {
+        let (pid, secret) = (word_of(mut r)?.to_u32(), word_of(mut r)?.to_u32())
+        for i in 0..db.sessions.len() { if db.sessions[i].pid == pid && db.sessions[i].secret == secret && db.sessions[i].job is .Some(_) { interrupt(mut db, i, Oops { code: "57014", message: "canceling statement due to user request" }) } }
+        hang_up(mut db, session)
+        return
+    }
+    if code >> 16 != 3 { fail oops("0A000", "unsupported frontend protocol") }
+    let open: u64 = 0
+    for s in db.sessions { if s.is_open { open += 1 } }
+    let given: Map<str, str> = Map.new()
+    while r.remaining() > 1 { let name = text_z(mut r)?; let value = text_z(mut r)?; given.insert(name, value) }
+    db.sessions[session].user = given.get_cloned("user") ?? "postgres"
+    if open > (std.num.parse_u64(db.max_connections) ?? 100) { send_oops(mut db, session, 'E', "FATAL", Oops { code: "53300", message: "sorry, too many clients already" }, ""); hang_up(mut db, session); return }
+    db.sessions[session].phase = .Ready
+    for (name, value) in given.entries() {
+        if name == "options" { for part in value.split(" ") { let pair = if part.starts_with("-c") { part[2..part.len()].clone() } else { part.clone() }; let two = pair.split("="); if two.len() == 2 { db.sessions[session].settings.insert(std.text.lower(two[0]).replace("-", "_"), two[1].clone()) } } }
+        else if name != "user" && name != "database" && name != "replication" && !name.starts_with("_pq_") { db.sessions[session].settings.insert(std.text.lower(name), value.clone()) }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
+    send(mut db, session, 'R', b)
+    for p in REPORTED { let now = setting(db, session, p.0); send_setting(mut db, session, p.1, now) }
+    let k = std.bytes.Bytes.new()
+    k.push_u32_be(db.sessions[session].pid)
+    k.push_u32_be(db.sessions[session].secret)
+    send(mut db, session, 'K', k)
+    send_ready(mut db, session)
+}
+
+/// Handles the next message of a session, if it is there as a whole and nothing waits.
+priv fn read_one(mut db: Db, session: u64) -> bool {
+    if !db.sessions[session].is_open || db.sessions[session].job is .Some(_) { return false }
+    let is_first = db.sessions[session].phase is .Hello
+    let head: u64 = if is_first { 0 } else { 1 }
+    let have = db.sessions[session].input.len()
+    let size: u64 = 0
+    if have >= head + 4 { for i in 0u64..4 { size = size << 8 | db.sessions[session].input[head + i].to_u64() } }
+    if have < head + 4 || have < head + size || size < 4 {
+        if db.sessions[session].is_left || (have >= head + 4 && size < 4) { hang_up(mut db, session); return true }
+        return false
+    }
+    let all = std.mem.replace(mut db.sessions[session].input, [])
+    let body = [all[i] for i in head + 4..head + size]
+    db.sessions[session].input = [all[i] for i in head + size..have]
+    if is_first {
+        let r: Result<(), Stop> = try hello(mut db, session, body)
+        if r is .Err(.Error(e)) { send_oops(mut db, session, 'E', "FATAL", e, ""); hang_up(mut db, session) }
+        return true
+    }
+    let kind = all[0]
+    if kind == 'X' { hang_up(mut db, session); return true }
+    if kind == 'S' {
+        db.sessions[session].skips = false
+        if db.sessions[session].xact.is_implicit { work(mut db, session, Job { task: end_task(), after: .Sync, sql: "" }) } else { send_ready(mut db, session) }
+        if db.sessions[session].xact.xid == 0 { db.sessions[session].portals = Map.new() }
+        return true
+    }
+    if db.sessions[session].skips || kind == 'd' || kind == 'c' || kind == 'f' || kind == 'p' { return true }
+    let sql = ""
+    let done: Result<(), Stop> = .Ok(())
+    if kind == 'Q' {
+        let r = std.bytes.Reader.new(body)
+        let text: Result<str, Stop> = try text_z(mut r)
+        match move text { .Ok(s) => simple_query(mut db, session, s), .Err(e) => { fail_message(mut db, session, e, ""); send_ready(mut db, session) } }
+    } else {
+        done = try extended(mut db, session, kind, body, mut sql)
+        if done is .Err(e) { fail_message(mut db, session, e, sql) }
+    }
+    true
+}
+
+/// Goes on until nobody can do anything more.
+priv fn pump(mut db: Db, first: u64) {
+    let is_moving = true
+    while is_moving {
+        is_moving = false
+        for n in 0..db.sessions.len() + 1 {
+            let s = if n == 0 { first } else { n - 1 }
+            while s < db.sessions.len() && read_one(mut db, s) { is_moving = true }
+        }
+        let is_freed = std.mem.replace(mut db.is_freed, false)
+        // Whoever has waited longest goes first.
+        let last: u64 = 0
+        loop {
+            let next: Option<u64> = .None
+            for i in 0..db.sessions.len() {
+                let s = db.sessions[i]
+                if s.job is .None || s.wait_order <= last { continue }
+                if next is .Some(b) { if db.sessions[b].wait_order < s.wait_order { continue } }
+                next = .Some(i)
+            }
+            let .Some(i) = next else { break }
+            last = db.sessions[i].wait_order
+            if (is_freed && db.sessions[i].sleeps_until is .None) || can_go_on(db, db.sessions[i]) { is_moving = true; let job = std.mem.replace(mut db.sessions[i].job, .None); if job is .Some(j) { work(mut db, i, j.clone()) } }
+        }
+    }
+}
+priv fn can_go_on(db: Db, s: Session) -> bool {
+    if s.sleeps_until is .Some(t) { return t <= db.now_us }
+    for w in s.waits_for { if w >= SESSION_BIT || is_running(db, w) { return false } }
+    true
+}
+/// Ends the statement that waits with an error.
+priv fn interrupt(mut db: Db, session: u64, e: Oops) { let job = std.mem.replace(mut db.sessions[session].job, .None); if job is .Some(j) { fail_job(mut db, session, j, e) } }
+
+/// The sessions that wait for each other in a ring with this one, or nothing.
+priv fn ring(db: Db, from: u64) -> Vec<u64> {
+    let path: Vec<u64> = [from]
+    let seen: Set<u64> = Set.new()
+    if follow(db, from, from, mut path, mut seen) { path } else { [] }
+}
+priv fn follow(db: Db, at: u64, goal: u64, mut path: Vec<u64>, mut seen: Set<u64>) -> bool {
+    for w in db.sessions[at].waits_for {
+        for i in 0..db.sessions.len() {
+            let is_it = if w >= SESSION_BIT { w == SESSION_BIT | i } else { db.sessions[i].xact.xid == w }
+            if !is_it { continue }
+            if i == goal { return true }
+            if !seen.insert(i) { continue }
+            path.push(i)
+            if follow(db, i, goal, mut path, mut seen) { return true }
+            let _: Option<u64> = try path.pop()
+        }
+    }
+    false
+}
+priv fn deadlock(db: Db, path: Vec<u64>) -> Oops {
+    let lines = [{
+        let me = db.sessions[path[i]]
+        let next = db.sessions[path[(i + 1) % path.len()]]
+        let what = match me.wants { .Some(w) => "${MODES[w.1]} on relation ${w.0}", .None => "ShareLock on transaction ${next.xact.xid}" }
+        "Process ${me.pid} waits for ${what}; blocked by process ${next.pid}."
+    } for i in 0..path.len()]
+    Oops { code: "40P01", message: "deadlock detected", detail: std.text.join(lines, "\n"), hint: "See server log for query details." }
+}
+
+// For the world around it.
+
+/// A database with nothing in it. The same number always makes the same random values.
+pub fn Db.new(seed: u64, now_us: i64) -> Db { Db { random: seed, now_us } }
+/// A new connection. The result is its number.
+pub fn Db.open(mut db: Db) -> u64 {
+    db.last_pid += 1
+    let secret = next_random(mut db).to_u32()
+    db.sessions.push(Session { pid: db.last_pid, secret })
+    db.sessions.len() - 1
+}
+pub fn Db.receive(mut db: Db, session: u64, bytes: [u8], now_us: i64) {
+    db.now_us = now_us
+    if session >= db.sessions.len() || !db.sessions[session].is_open { return }
+    for b in bytes { db.sessions[session].input.push(b) }
+    pump(mut db, session)
+}
+/// The client is gone. What waits goes on without it.
+pub fn Db.close(mut db: Db, session: u64, now_us: i64) {
+    db.now_us = now_us
+    if session >= db.sessions.len() || !db.sessions[session].is_open { return }
+    db.sessions[session].is_left = true
+    pump(mut db, session)
+}
+/// The bytes for the clients since the last time.
+pub fn Db.take(mut db: Db) -> Vec<Sent> { std.mem.replace(mut db.out, []) }
+/// When `wake` has to be called next.
+pub fn Db.due(db: Db) -> Option<i64> {
+    let out: Option<i64> = .None
+    for i in 0..db.sessions.len() { if db.sessions[i].job is .Some(_) { let t = deadline(db, i); if t is .Some(at) { if out is .Some(o) { if o <= at { continue } }; out = .Some(at) } } }
+    out
+}
+priv fn deadline(db: Db, i: u64) -> Option<i64> {
+    let s = db.sessions[i]
+    let out = s.sleeps_until ?? std.i64.MAX
+    if s.sleeps_until is .None {
+        if !s.is_checked { out = s.waits_since + DEADLOCK_US }
+        let limit = time_setting(db, i, "lock_timeout")
+        if limit > 0 { out = std.num.min(out, s.waits_since + limit) }
+    }
+    let limit = time_setting(db, i, "statement_timeout")
+    if limit > 0 { out = std.num.min(out, s.query_us + limit) }
+    if out == std.i64.MAX { .None } else { .Some(out) }
+}
+pub fn Db.wake(mut db: Db, now_us: i64) {
+    db.now_us = now_us
+    for i in 0..db.sessions.len() {
+        if db.sessions[i].job is .None { continue }
+        let (since, began) = (db.sessions[i].waits_since, db.sessions[i].query_us)
+        let is_asleep = db.sessions[i].sleeps_until is .Some(_)
+        let total = time_setting(db, i, "statement_timeout")
+        if total > 0 && now_us >= began + total { interrupt(mut db, i, Oops { code: "57014", message: "canceling statement due to statement timeout" }); continue }
+        if is_asleep { continue }
+        let limit = time_setting(db, i, "lock_timeout")
+        if limit > 0 && now_us >= since + limit { interrupt(mut db, i, Oops { code: "55P03", message: "canceling statement due to lock timeout" }); continue }
+        if !db.sessions[i].is_checked && now_us >= since + DEADLOCK_US {
+            db.sessions[i].is_checked = true
+            let path = ring(db, i)
+            if !path.is_empty() { let e = deadlock(db, path); interrupt(mut db, i, e) }
+        }
+    }
+    pump(mut db, 0)
+}
+/// The process ends at once. What was committed stays, and all connections break.
+pub fn Db.crash(mut db: Db) {
+    for i in 0..db.sessions.len() { if db.sessions[i].is_open { db.sessions[i].is_left = true; db.sessions[i].job = .None; hang_up(mut db, i) } }
+    db.out = []
+}
+/// Runs SQL without a client, such as the schema of a world.
+pub fn Db.run(mut db: Db, sql: str) fails { Oops } {
+    let s = db.open()
+    db.sessions[s].phase = .Ready
+    let failed: Option<Oops> = .None
+    let body = std.bytes.Bytes.new()
+    body.push_byte('Q')
+    body.push_u32_be((sql.len() + 5).to_u32())
+    push_z(mut body, sql)
+    for b in body.view_of() { db.sessions[s].input.push(b) }
+    db.is_noting = true
+    pump(mut db, s)
+    db.is_noting = false
+    failed = std.mem.replace(mut db.noted, .None)
+    db.sessions[s].is_left = true
+    pump(mut db, s)
+    db.out = []
+    if failed is .Some(e) { fail e.clone() }
+}

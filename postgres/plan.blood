@@ -1,0 +1,119 @@
+/// A statement whose names and types are known: this is what runs.
+namespace postgres
+
+@derive(Eq, Copy)
+pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Eq)
+pub enum Ex {
+    Const(Datum), Param(u64),
+    /// A column of the row that the query works on, or that a query `up` levels outside of it works on.
+    Col { up: u64, at: u64 },
+    /// What the groups and the windows of the query have for the row.
+    Agg(u64), Win(u64),
+    /// What the nearest `Quant` or `InQuery` compares now.
+    Held(u64),
+    And(Vec<Ex>), Or(Vec<Ex>), Not(Ex),
+    IsNull { it: Ex, not: bool }, IsBool { it: Ex, value: Option<bool>, not: bool }, Distinct { left: Ex, right: Ex, not: bool },
+    /// Both sides have the same type.
+    Compare { op: Cmp, left: Ex, right: Ex },
+    /// `+ - * / %` on numbers of the type `ty`.
+    Math { op: u8, ty: u32, left: Ex, right: Ex },
+    Call { name: str, args: Vec<Ex>, types: Vec<u32>, ty: u32, is_strict: bool },
+    Case { whens: Vec<(Ex, Ex)>, other: Ex },
+    Coalesce(Vec<Ex>), Most { items: Vec<Ex>, is_least: bool },
+    In { it: Ex, list: Vec<Ex>, not: bool },
+    Cast { it: Ex, from: u32, to: u32, mod: i64, is_explicit: bool },
+    List(Vec<Ex>), Row { items: Vec<Ex>, types: Vec<u32>, names: Vec<str> },
+    Field { it: Ex, at: u64 },
+    Quant { left: Ex, list: Ex, all: bool, when: Ex },
+    InQuery { left: Vec<Ex>, query: Query, all: bool, when: Ex },
+    Exists(Query), Scalar(Query), ListQuery(Query),
+}
+
+@derive(Eq)
+pub struct Out { name: str, ty: u32, mod: i64 = -1, table: u32 = 0, column: u64 = 0 }
+
+@derive(Eq)
+pub struct Sort { it: SortKey, is_down: bool, nulls_first: bool }
+@derive(Eq)
+pub enum SortKey { Item(u64), It(Ex) }
+
+@derive(Eq)
+pub struct Query {
+    id: u64, ctes: Vec<CtePlan>, body: Plan, order: Vec<Sort>, limit: Option<Ex>, offset: Option<Ex>, locks: Vec<LockPlan>, out: Vec<Out>,
+    /// Whether its rows are the same for each row of the queries around it.
+    is_free: bool,
+}
+@derive(Eq)
+pub struct CtePlan { id: u64, query: Vec<Query>, change: Vec<Action>, is_recursive: bool }
+@derive(Eq)
+pub struct LockPlan { leaf: u64, table: u32, strength: Strength, on_lock: OnLock }
+@derive(Eq)
+pub enum Plan { Core(CorePlan), Values(Vec<Vec<Ex>>), Set { op: SetOp, all: bool, sides: Vec<Query> } }
+@derive(Eq)
+pub struct CorePlan {
+    source: Option<Source>, width: u64, leaves: u64, where: Option<Ex>,
+    is_grouped: bool, group: Vec<Ex>, aggs: Vec<Agg>, having: Option<Ex>, wins: Vec<Win>,
+    items: Vec<Ex>, distinct: bool, distinct_on: Vec<Ex>,
+    /// The items that are sets, such as `unnest(...)`: each of their rows makes one of the query.
+    sets: Vec<u64>,
+}
+@derive(Eq)
+pub struct Agg { name: str, args: Vec<Ex>, types: Vec<u32>, is_distinct: bool, order: Vec<Sort>, filter: Option<Ex>, ty: u32 }
+@derive(Eq)
+pub struct Win { it: Agg, partition: Vec<Ex>, order: Vec<Sort>, frame: Extent }
+@derive(Eq)
+pub enum Source {
+    /// `filters` are the conditions that need only this table. `leaf` is where its version is among those of a row.
+    Table { oid: u32, leaf: u64, at: u64, count: u64, filters: Vec<Ex> },
+    Query { query: Query, at: u64, count: u64 }, Cte { id: u64, at: u64, count: u64 }, System { name: str, at: u64, count: u64 },
+    Call { name: str, args: Vec<Ex>, types: Vec<u32>, at: u64, count: u64, has_count: bool, out: Vec<Out> },
+    Join { kind: JoinKind, left: Source, right: Source, on: Option<Ex>, left_from: u64, right_from: u64, right_to: u64, leaf_from: u64, leaf_to: u64 },
+    One,
+}
+
+/// The rules that a new row has to follow.
+@derive(Eq)
+pub struct Rules { required: Vec<u64>, generated: Vec<(u64, Ex)>, checks: Vec<(str, Ex)> }
+@derive(Eq)
+pub struct ConflictPlan { indexes: Vec<u64>, set: Option<Vec<(u64, Ex)>>, where: Option<Ex> }
+@derive(Eq)
+pub enum Action {
+    Insert { ctes: Vec<CtePlan>, table: u32, rows: Vec<Vec<Ex>>, source: Vec<Query>, targets: Vec<Ex>, conflict: Option<ConflictPlan>, rules: Rules, returning: Vec<Ex>, out: Vec<Out> },
+    /// An update, or a deletion if `set` is `.None`.
+    Change { ctes: Vec<CtePlan>, table: u32, source: Source, width: u64, leaves: u64, where: Option<Ex>, set: Option<Vec<(u64, Ex)>>, rules: Rules, returning: Vec<Ex>, out: Vec<Out> },
+}
+fn Action.out(a: Action) -> Vec<Out> { match a { .Insert { out, .. } => out.clone(), .Change { out, .. } => out.clone() } }
+
+/// Calls `f` for each part of an expression, but not for the parts of those, and not for queries in it.
+fn each_part(e: Ex, f: |Ex| -> ()) {
+    match e {
+        .Const(_) | .Param(_) | .Col { .. } | .Agg(_) | .Win(_) | .Held(_) | .Exists(_) | .Scalar(_) | .ListQuery(_) => {}
+        .And(items) | .Or(items) | .Coalesce(items) | .List(items) => for i in items { f(i) },
+        .Not(it) => f(it),
+        .IsNull { it, .. } | .IsBool { it, .. } | .Cast { it, .. } | .Field { it, .. } => f(it),
+        .Distinct { left, right, .. } | .Compare { left, right, .. } | .Math { left, right, .. } => { f(left); f(right) }
+        .Call { args, .. } => for i in args { f(i) },
+        .Case { whens, other } => { for w in whens { f(w.0); f(w.1) }; f(other) }
+        .Most { items, .. } | .Row { items, .. } => for i in items { f(i) },
+        .In { it, list, .. } => { f(it); for i in list { f(i) } }
+        .Quant { left, list, when, .. } => { f(left); f(list); f(when) }
+        .InQuery { left, .. } => for i in left { f(i) },
+    }
+}
+
+/// Which columns of its own query an expression needs, and whether it can be computed at any time and any number of times.
+pub struct Needs { low: u64, high: u64, is_plain: bool, has_aggs: bool }
+fn needs_of(e: Ex) -> Needs { let n = Needs { low: std.u64.MAX, high: 0, is_plain: true, has_aggs: false }; gather(e, mut n); n }
+priv fn gather(e: Ex, mut n: Needs) {
+    match e {
+        .Col { up, at } => if up == 0 { n.low = std.num.min(n.low, at); n.high = std.num.max(n.high, at) },
+        .Exists(_) | .Scalar(_) | .ListQuery(_) | .InQuery { .. } => n.is_plain = false,
+        .Call { name, .. } => if is_volatile(name) { n.is_plain = false },
+        .Agg(_) | .Win(_) => { n.is_plain = false; n.has_aggs = true }
+        _ => {}
+    }
+    each_part(e) { p => gather(p, mut n) }
+}
+fn is_volatile(name: str) -> bool { " nextval setval currval lastval random gen_random_uuid uuid_generate_v4 uuidv4 uuidv7 pg_sleep clock_timestamp pg_advisory_lock pg_advisory_xact_lock pg_try_advisory_lock pg_try_advisory_xact_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_lock_shared pg_advisory_xact_lock_shared pg_try_advisory_lock_shared pg_try_advisory_xact_lock_shared pg_advisory_unlock_shared pg_notify set_config ".contains(" ${name} ") }

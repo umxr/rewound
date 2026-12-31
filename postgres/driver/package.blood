@@ -1,0 +1,7 @@
+/// Puts the database on standard input and output, so that tests can compare it with a real PostgreSQL.
+Package {
+    name: "postgres_driver"
+    entry: "postgres_driver.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "postgres", source: .Path { path: ".." } }]
+}

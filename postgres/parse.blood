@@ -1,0 +1,979 @@
+/// SQL text to a tree.
+namespace postgres
+
+priv struct Parser { sql: str, all: Vec<Lexeme>, i: u64 }
+
+/// The statements in `sql`.
+fn parse(sql: str) -> Vec<Statement> fails { Stop } {
+    let p = Parser { sql: sql.clone(), all: lex(sql)?, i: 0 }
+    let out: Vec<Statement> = []
+    while true {
+        while mark(mut p, ";") {}
+        if p.all[p.i].token is .End { break }
+        out.push(statement(mut p)?)
+        if !(p.all[p.i].token is .End) && !is_mark(p, ";") { fail p.unexpected() }
+    }
+    out
+}
+
+fn Parser.unexpected(p: Parser) -> Stop {
+    let l = p.all[p.i]
+    if l.token is .End { syntax("syntax error at end of input", l.at) } else { syntax("syntax error at or near \"${p.sql[l.at..l.end]}\"", l.at) }
+}
+priv fn here(p: Parser) -> u64 { p.all[p.i].at }
+priv fn is_word_at(p: Parser, ahead: u64, word: str) -> bool { p.i + ahead < p.all.len() && (p.all[p.i + ahead].token is .Word(w) && w == word) }
+priv fn is_word(p: Parser, word: str) -> bool { is_word_at(p, 0, word) }
+priv fn is_mark_at(p: Parser, ahead: u64, sign: str) -> bool { p.i + ahead < p.all.len() && (p.all[p.i + ahead].token is .Mark(m) && m == sign) }
+priv fn is_mark(p: Parser, sign: str) -> bool { is_mark_at(p, 0, sign) }
+/// Takes the word if it is the next.
+priv fn word(mut p: Parser, name: str) -> bool { if is_word(p, name) { p.i += 1; true } else { false } }
+/// Takes all of the words, or none.
+priv fn words(mut p: Parser, names: str) -> bool {
+    let list = names.split(" ")
+    for i in 0..list.len() { if !is_word_at(p, i, list[i]) { return false } }
+    p.i += list.len()
+    true
+}
+priv fn mark(mut p: Parser, sign: str) -> bool { if is_mark(p, sign) { p.i += 1; true } else { false } }
+priv fn need_word(mut p: Parser, name: str) fails { Stop } { if !word(mut p, name) { fail p.unexpected() } }
+priv fn need(mut p: Parser, sign: str) fails { Stop } { if !mark(mut p, sign) { fail p.unexpected() } }
+
+priv const RESERVED: str = " all analyse analyze and any array as asc asymmetric both case cast check collate column constraint create current_catalog current_date current_role current_time current_timestamp current_user default deferrable desc distinct do else end except false fetch for foreign from grant group having in initially intersect into lateral leading limit localtime localtimestamp not null offset on only or order placing primary references returning select session_user some symmetric table then to trailing true union unique user using variadic when where window with "
+/// Words that can be names, but not that of a table that has no `AS`.
+priv const JOINS: str = " cross full inner is isnull join left like ilike natural notnull outer overlaps right similar tablesample set "
+
+priv fn name_or_none(mut p: Parser, not_these: str) -> Option<str> {
+    let found: Option<str> = match p.all[p.i].token {
+        .Quoted(q) => .Some(q.clone()),
+        .Word(w) => if RESERVED.contains(" ${w} ") || not_these.contains(" ${w} ") { .None } else { .Some(w.clone()) },
+        _ => .None,
+    }
+    if found is .Some(_) { p.i += 1 }
+    found
+}
+priv fn name(mut p: Parser) -> str fails { Stop } { name_or_none(mut p, "") ?? fail p.unexpected() }
+/// After a dot and after `AS`, every word is a name.
+priv fn any_name(mut p: Parser) -> str fails { Stop } {
+    let found = match p.all[p.i].token { .Quoted(q) => q.clone(), .Word(w) => w.clone(), _ => fail p.unexpected() }
+    p.i += 1
+    found
+}
+priv fn named(mut p: Parser) -> Named fails { Stop } {
+    let at = here(p)
+    let first = name(mut p)?
+    if mark(mut p, ".") { Named { schema: first, name: any_name(mut p)?, at } } else { Named { schema: "", name: first, at } }
+}
+priv fn names(mut p: Parser) -> Vec<str> fails { Stop } {
+    need(mut p, "(")?
+    let out: Vec<str> = []
+    while true { out.push(name(mut p)?); if !mark(mut p, ",") { break } }
+    need(mut p, ")")?
+    out
+}
+priv fn names_if_any(mut p: Parser) -> Vec<str> fails { Stop } { if is_mark(p, "(") { names(mut p)? } else { [] } }
+priv fn text(mut p: Parser) -> str fails { Stop } {
+    let .Text(s) = p.all[p.i].token.clone() else { fail p.unexpected() }
+    p.i += 1
+    s
+}
+priv fn whole(mut p: Parser) -> i64 fails { Stop } {
+    let neg = mark(mut p, "-")
+    let .Number(s) = p.all[p.i].token.clone() else { fail p.unexpected() }
+    let read: Option<i64> = try std.num.parse_i64(s)
+    let .Some(n) = read else { fail p.unexpected() }
+    p.i += 1
+    if neg { -n } else { n }
+}
+
+// Expressions, from the operators that bind the weakest to those that bind the strongest.
+
+priv fn expr(mut p: Parser) -> Ast fails { Stop } {
+    let first = conjunction(mut p)?
+    if !is_word(p, "or") { return first }
+    let all: Vec<Ast> = [first]
+    while word(mut p, "or") { all.push(conjunction(mut p)?) }
+    .Or(all)
+}
+priv fn exprs(mut p: Parser) -> Vec<Ast> fails { Stop } {
+    let out: Vec<Ast> = []
+    while true { out.push(expr(mut p)?); if !mark(mut p, ",") { break } }
+    out
+}
+priv fn conjunction(mut p: Parser) -> Ast fails { Stop } {
+    let first = negation(mut p)?
+    if !is_word(p, "and") { return first }
+    let all: Vec<Ast> = [first]
+    while word(mut p, "and") { all.push(negation(mut p)?) }
+    .And(all)
+}
+priv fn negation(mut p: Parser) -> Ast fails { Stop } { if word(mut p, "not") { .Not(negation(mut p)?) } else { test_of(mut p)? } }
+
+priv fn test_of(mut p: Parser) -> Ast fails { Stop } {
+    let it = comparison(mut p)?
+    while true {
+        let at = here(p)
+        if word(mut p, "isnull") { it = .IsNull { it, not: false }; continue }
+        if word(mut p, "notnull") { it = .IsNull { it, not: true }; continue }
+        if !word(mut p, "is") { break }
+        let not = word(mut p, "not")
+        if word(mut p, "null") { it = .IsNull { it, not } }
+        else if word(mut p, "true") { it = .IsBool { it, value: .Some(true), not } }
+        else if word(mut p, "false") { it = .IsBool { it, value: .Some(false), not } }
+        else if word(mut p, "unknown") { it = .IsBool { it, value: .None, not } }
+        else if words(mut p, "distinct from") { it = .Distinct { left: it, right: comparison(mut p)?, not, at } }
+        else { fail p.unexpected() }
+    }
+    it
+}
+
+priv fn comparison(mut p: Parser) -> Ast fails { Stop } {
+    let left = membership(mut p)?
+    while true {
+        let .Mark(op) = p.all[p.i].token.clone() else { break }
+        if !" = < > <= >= <> ".contains(" ${op} ") { break }
+        let at = here(p)
+        p.i += 1
+        left = quantified(mut p, left, op, at)? ?? .Op { op, left: left.clone(), right: membership(mut p)?, is_prefix: false, at }
+    }
+    left
+}
+/// `ANY (...)`, `SOME (...)` or `ALL (...)` after an operator.
+priv fn quantified(mut p: Parser, left: Ast, op: str, at: u64) -> Option<Ast> fails { Stop } {
+    if !((is_word(p, "any") || is_word(p, "some") || is_word(p, "all")) && is_mark_at(p, 1, "(")) { return .None }
+    let all = is_word(p, "all")
+    p.i += 2
+    let out: Ast = if is_query(p) { .QuantQuery { op: op.clone(), left: left.clone(), query: select(mut p)?, all, at } } else { .Quant { op: op.clone(), left: left.clone(), right: expr(mut p)?, all, at } }
+    need(mut p, ")")?
+    .Some(out)
+}
+
+priv fn membership(mut p: Parser) -> Ast fails { Stop } {
+    let it = operation(mut p)?
+    while true {
+        let at = here(p)
+        let not = is_word(p, "not") && (is_word_at(p, 1, "in") || is_word_at(p, 1, "between") || is_word_at(p, 1, "like") || is_word_at(p, 1, "ilike"))
+        if not { p.i += 1 }
+        if word(mut p, "in") {
+            need(mut p, "(")?
+            it = if is_query(p) { .InQuery { it, query: select(mut p)?, not, at } } else { .In { it, list: exprs(mut p)?, not, at } }
+            need(mut p, ")")?
+        } else if word(mut p, "between") {
+            let is_free = word(mut p, "symmetric")
+            let low = operation(mut p)?
+            need_word(mut p, "and")?
+            let high = operation(mut p)?
+            it = if is_free { .Or([.Between { it: it.clone(), low: low.clone(), high: high.clone(), not, at }, .Between { it, low: high, high: low, not, at }]) } else { .Between { it, low, high, not, at } }
+        } else if is_word(p, "like") || is_word(p, "ilike") {
+            let ignores_case = is_word(p, "ilike")
+            p.i += 1
+            if quantified(mut p, it, if ignores_case { "~~*" } else { "~~" }, at)? is .Some(q) { it = if not { .Not(q) } else { q }; continue }
+            let pattern = operation(mut p)?
+            let escape: Ast = if word(mut p, "escape") { operation(mut p)? } else { .Null }
+            it = .Like { it, pattern, escape, ignores_case, not, at }
+        } else { break }
+    }
+    it
+}
+
+/// All operators that have no place of their own.
+priv fn operation(mut p: Parser) -> Ast fails { Stop } {
+    let left = sum(mut p)?
+    while true {
+        let op = ""
+        let at = here(p)
+        if is_word(p, "operator") && is_mark_at(p, 1, "(") {
+            p.i += 2
+            while is_mark_at(p, 1, ".") { p.i += 2 }
+            let .Mark(m) = p.all[p.i].token.clone() else { fail p.unexpected() }
+            op = m
+            p.i += 1
+            need(mut p, ")")?
+        } else {
+            let .Mark(m) = p.all[p.i].token.clone() else { break }
+            if " = < > <= >= <> + - * / % ^ ( ) [ ] , ; : :: . := ".contains(" ${m} ") { break }
+            op = m
+            p.i += 1
+        }
+        left = quantified(mut p, left, op, at)? ?? .Op { op, left: left.clone(), right: sum(mut p)?, is_prefix: false, at }
+    }
+    left
+}
+priv fn sum(mut p: Parser) -> Ast fails { Stop } {
+    let left = product(mut p)?
+    while true {
+        let at = here(p)
+        let op = if is_mark(p, "+") { "+" } else if is_mark(p, "-") { "-" } else { break }
+        p.i += 1
+        left = .Op { op, left, right: product(mut p)?, is_prefix: false, at }
+    }
+    left
+}
+priv fn product(mut p: Parser) -> Ast fails { Stop } {
+    let left = power(mut p)?
+    while true {
+        let at = here(p)
+        let op = if is_mark(p, "*") { "*" } else if is_mark(p, "/") { "/" } else if is_mark(p, "%") { "%" } else { break }
+        p.i += 1
+        left = .Op { op, left, right: power(mut p)?, is_prefix: false, at }
+    }
+    left
+}
+priv fn power(mut p: Parser) -> Ast fails { Stop } {
+    let left = zoned(mut p)?
+    while is_mark(p, "^") { let at = here(p); p.i += 1; left = .Op { op: "^", left, right: zoned(mut p)?, is_prefix: false, at } }
+    left
+}
+priv fn zoned(mut p: Parser) -> Ast fails { Stop } {
+    let it = signed(mut p)?
+    while true {
+        let at = here(p)
+        if words(mut p, "at time zone") { it = .Call(Call { name: "timezone", args: [signed(mut p)?, it], at }) }
+        else if word(mut p, "collate") { let _ = named(mut p)? } else { break }
+    }
+    it
+}
+priv fn signed(mut p: Parser) -> Ast fails { Stop } {
+    let at = here(p)
+    if mark(mut p, "+") { return signed(mut p)? }
+    if mark(mut p, "-") {
+        if p.all[p.i].token is .Number(n) { if !is_mark_at(p, 1, "::") && !is_mark_at(p, 1, "[") { let text = "-${n}"; p.i += 1; return .Number(text) } }
+        return .Op { op: "-", left: .Null, right: signed(mut p)?, is_prefix: true, at }
+    }
+    for op in ["~", "@", "!!", "|/"] { if mark(mut p, op) { return .Op { op: op.clone(), left: .Null, right: signed(mut p)?, is_prefix: true, at } } }
+    suffixed(mut p)?
+}
+priv fn suffixed(mut p: Parser) -> Ast fails { Stop } {
+    let from = here(p)
+    let is_grouped = is_mark(p, "(")
+    let it = primary(mut p)?
+    while true {
+        let at = here(p)
+        // An error in a text is at the text, and not at its type.
+        if mark(mut p, "::") { let at = if it is .Text(_) { from } else { at }; it = .Cast { it, to: type_name(mut p)?, at } }
+        else if mark(mut p, "[") {
+            let from: Option<Ast> = if is_mark(p, ":") { .None } else { .Some(expr(mut p)?) }
+            if mark(mut p, ":") { it = .Slice { it, from, to: if is_mark(p, "]") { .None } else { .Some(expr(mut p)?) } } } else { it = .Index { it, at: from ?? .Null } }
+            need(mut p, "]")?
+        }
+        else if is_mark(p, ".") && (is_grouped || !(it is .Name { .. })) && !(it is .Star { .. }) { p.i += 1; it = if mark(mut p, "*") { fail oops("0A000", "(row).* is not supported here") } else { .Field { it, name: any_name(mut p)?, at } } }
+        else { break }
+    }
+    it
+}
+
+priv fn is_query(p: Parser) -> bool { let i: u64 = 0; while is_mark_at(p, i, "(") { i += 1 }; is_word_at(p, i, "select") || is_word_at(p, i, "with") || is_word_at(p, i, "values") }
+
+priv fn primary(mut p: Parser) -> Ast fails { Stop } {
+    let at = here(p)
+    match p.all[p.i].token.clone() {
+        .Number(n) => { p.i += 1; .Number(n) }
+        .Text(s) => { p.i += 1; .Text(s) }
+        .Param(n) => { p.i += 1; .Param { n, at } }
+        .Mark(m) => {
+            if m == "*" { p.i += 1; return .Star { of: [], at } }
+            if m != "(" { fail p.unexpected() }
+            if is_query(p) {
+                p.i += 1
+                let query = select(mut p)?
+                need(mut p, ")")?
+                return .Scalar { query, at }
+            }
+            p.i += 1
+            let items = exprs(mut p)?
+            need(mut p, ")")?
+            // The brackets around a name matter: `(t).a` is a field of a row.
+            if items.len() == 1 { items[0].clone() } else { .Row(items) }
+        }
+        .Quoted(_) => name_or_call(mut p, at)?,
+        .Word(w) => word_or_call(mut p, w, at)?,
+        .End => fail p.unexpected(),
+    }
+}
+
+priv fn call(name: str, move args: Vec<Ast>, at: u64) -> Ast { .Call(Call { name: name.clone(), args, at }) }
+
+priv fn word_or_call(mut p: Parser, w: str, at: u64) -> Ast fails { Stop } {
+    match w {
+        "null" => { p.i += 1; return .Null }
+        "true" => { p.i += 1; return .Bool(true) }
+        "false" => { p.i += 1; return .Bool(false) }
+        "default" => { p.i += 1; return .Default }
+        "case" => { p.i += 1; return case_of(mut p, at)? }
+        "current_timestamp" | "current_date" | "current_time" | "localtimestamp" | "localtime" | "current_user" | "session_user" | "user" | "current_role" | "current_catalog" | "current_schema" => {
+            p.i += 1
+            if mark(mut p, "(") { if !is_mark(p, ")") { let _ = whole(mut p)? }; need(mut p, ")")? }
+            return call(if w == "user" || w == "current_role" { "current_user" } else { w }, [], at)
+        }
+        "array" => {
+            p.i += 1
+            if mark(mut p, "(") { let query = select(mut p)?; need(mut p, ")")?; return .ListQuery { query, at } }
+            return list_of(mut p, at)?
+        }
+        "exists" => if is_mark_at(p, 1, "(") { p.i += 2; let query = select(mut p)?; need(mut p, ")")?; return .Exists(query) },
+        "row" => if is_mark_at(p, 1, "(") { p.i += 2; let items: Vec<Ast> = if is_mark(p, ")") { [] } else { exprs(mut p)? }; need(mut p, ")")?; return .Row(items) },
+        "cast" => if is_mark_at(p, 1, "(") { p.i += 2; let it = expr(mut p)?; need_word(mut p, "as")?; let to = type_name(mut p)?; need(mut p, ")")?; return .Cast { it, to, at } },
+        "extract" => if is_mark_at(p, 1, "(") {
+            p.i += 2
+            let unit = if p.all[p.i].token is .Text(_) { text(mut p)? } else { any_name(mut p)? }
+            need_word(mut p, "from")?
+            let it = expr(mut p)?
+            need(mut p, ")")?
+            return call("extract", [.Text(unit), it], at)
+        },
+        "position" => if is_mark_at(p, 1, "(") { p.i += 2; let what = operation(mut p)?; need_word(mut p, "in")?; let whole = expr(mut p)?; need(mut p, ")")?; return call("position", [whole, what], at) },
+        "substring" => if is_mark_at(p, 1, "(") {
+            p.i += 2
+            let args: Vec<Ast> = [expr(mut p)?]
+            if word(mut p, "from") { args.push(expr(mut p)?) } else if is_word(p, "for") { args.push(.Number("1")) }
+            if word(mut p, "for") { args.push(expr(mut p)?) }
+            while mark(mut p, ",") { args.push(expr(mut p)?) }
+            need(mut p, ")")?
+            return call("substring", args, at)
+        },
+        "trim" => if is_mark_at(p, 1, "(") {
+            p.i += 2
+            let how = if word(mut p, "leading") { "ltrim" } else if word(mut p, "trailing") { "rtrim" } else { let _ = word(mut p, "both"); "btrim" }
+            let args: Vec<Ast> = if word(mut p, "from") { [expr(mut p)?] } else {
+                let first = expr(mut p)?
+                if word(mut p, "from") { [expr(mut p)?, first] } else if mark(mut p, ",") { [first, expr(mut p)?] } else { [first] }
+            }
+            need(mut p, ")")?
+            return call(how, args, at)
+        },
+        _ => {}
+    }
+    // A type before a text: `date '2026-01-01'`, `interval '1 day'`, `timestamp with time zone '...'`.
+    if " date time timestamp timestamptz interval bool boolean int integer bigint numeric float text varchar uuid json jsonb double bytea inet ".contains(" ${w} ") && !is_mark_at(p, 1, "(") && !is_mark_at(p, 1, ".") {
+        let from = p.i
+        let to: Option<TypeName> = try type_name(mut p)
+        if to is .Some(ty) { if p.all[p.i].token is .Text(s) {
+            let value = s.clone()
+            p.i += 1
+            let is_unit = ty.name == "interval" && (is_word(p, "year") || is_word(p, "month") || is_word(p, "day") || is_word(p, "hour") || is_word(p, "minute") || is_word(p, "second"))
+            if is_unit { value = "${value} ${any_name(mut p)?}" }
+            return .Cast { it: .Text(value), to: ty.clone(), at }
+        } }
+        p.i = from
+    }
+    // `left` and `right` are functions too.
+    if RESERVED.contains(" ${w} ") && !(is_mark_at(p, 1, "(") && w != "select" && w != "from" && w != "where") { fail p.unexpected() }
+    name_or_call(mut p, at)?
+}
+
+priv fn list_of(mut p: Parser, at: u64) -> Ast fails { Stop } {
+    need(mut p, "[")?
+    let items: Vec<Ast> = []
+    while !is_mark(p, "]") { let here_at = here(p); items.push(if is_mark(p, "[") { list_of(mut p, here_at)? } else { expr(mut p)? }); if !mark(mut p, ",") { break } }
+    need(mut p, "]")?
+    .List { items, at }
+}
+
+priv fn case_of(mut p: Parser, at: u64) -> Ast fails { Stop } {
+    let it: Option<Ast> = if is_word(p, "when") { .None } else { .Some(expr(mut p)?) }
+    let whens: Vec<(Ast, Ast)> = []
+    while word(mut p, "when") { let when = expr(mut p)?; need_word(mut p, "then")?; whens.push((when, expr(mut p)?)) }
+    let other: Option<Ast> = if word(mut p, "else") { .Some(expr(mut p)?) } else { .None }
+    need_word(mut p, "end")?
+    if whens.is_empty() { fail p.unexpected() }
+    .Case { it, whens, other, at }
+}
+
+priv fn name_or_call(mut p: Parser, at: u64) -> Ast fails { Stop } {
+    let parts: Vec<str> = [any_name(mut p)?]
+    while mark(mut p, ".") {
+        if mark(mut p, "*") { return .Star { of: parts, at } }
+        parts.push(any_name(mut p)?)
+    }
+    if !mark(mut p, "(") { return .Name { parts, at } }
+    let c = Call { name: parts[parts.len() - 1].clone(), args: [], at }
+    if mark(mut p, "*") { c.is_star = true } else if !is_mark(p, ")") {
+        if word(mut p, "distinct") { c.is_distinct = true } else { let _ = word(mut p, "all") }
+        while true {
+            let _ = word(mut p, "variadic")
+            let arg = expr(mut p)?
+            // A name before a value, `f(days => 1)`.
+            if mark(mut p, "=>") || mark(mut p, ":=") { c.args.push(.Op { op: "=>", left: arg, right: expr(mut p)?, is_prefix: false, at }) } else { c.args.push(arg) }
+            if !mark(mut p, ",") { break }
+        }
+        c.order = order_by(mut p)?
+    }
+    need(mut p, ")")?
+    if words(mut p, "within group") { fail oops("0A000", "WITHIN GROUP is not supported here") }
+    if word(mut p, "filter") { need(mut p, "(")?; need_word(mut p, "where")?; c.filter.push(expr(mut p)?); need(mut p, ")")? }
+    if word(mut p, "over") { c.over = .Some(if is_mark(p, "(") { window(mut p)? } else { Window { base: name(mut p)?, partition: [], order: [], frame: .Usual } }) }
+    .Call(c)
+}
+priv fn window(mut p: Parser) -> Window fails { Stop } {
+    need(mut p, "(")?
+    let w = Window { base: "", partition: [], order: [], frame: .Usual }
+    if !is_word(p, "partition") && !is_word(p, "order") && !is_word(p, "rows") && !is_word(p, "range") { w.base = name_or_none(mut p, "") ?? "" }
+    if words(mut p, "partition by") { w.partition = exprs(mut p)? }
+    w.order = order_by(mut p)?
+    if words(mut p, "rows between unbounded preceding and unbounded following") || words(mut p, "range between unbounded preceding and unbounded following") { w.frame = .Whole }
+    else if words(mut p, "rows between unbounded preceding and current row") || words(mut p, "rows unbounded preceding") { w.frame = .Rows }
+    else if !words(mut p, "range between unbounded preceding and current row") { let _ = words(mut p, "range unbounded preceding") }
+    if !is_mark(p, ")") && (is_word(p, "rows") || is_word(p, "range")) { fail oops("0A000", "this frame of a window is not supported here") }
+    need(mut p, ")")?
+    w
+}
+
+priv fn order_by(mut p: Parser) -> Vec<SortBy> fails { Stop } {
+    let out: Vec<SortBy> = []
+    if !words(mut p, "order by") { return out }
+    while true {
+        let it = expr(mut p)?
+        let is_down = word(mut p, "desc")
+        if !is_down { let _ = word(mut p, "asc") }
+        let nulls_first: Option<bool> = if words(mut p, "nulls first") { .Some(true) } else if words(mut p, "nulls last") { .Some(false) } else { .None }
+        out.push(SortBy { it, is_down, nulls_first })
+        if !mark(mut p, ",") { break }
+    }
+    out
+}
+
+fn type_name(mut p: Parser) -> TypeName fails { Stop } {
+    let _ = word(mut p, "setof")
+    let is_plain = p.all[p.i].token is .Word(_)
+    let at = here(p)
+    let ty = TypeName { name: any_name(mut p)?, mods: [], is_list: false, at }
+    while mark(mut p, ".") { ty.name = any_name(mut p)?; is_plain = true }
+    if is_plain {
+        if ty.name == "double" { need_word(mut p, "precision")?; ty.name = "float8" }
+        if ty.name == "character" || ty.name == "char" || ty.name == "nchar" { ty.name = if word(mut p, "varying") { "varchar" } else { "bpchar" } }
+        if ty.name == "national" { need_word(mut p, "character")?; ty.name = if word(mut p, "varying") { "varchar" } else { "bpchar" } }
+    } else if ty.name == "char" { ty.name = "\"char\"" }
+    if mark(mut p, "(") { while true { ty.mods.push(whole(mut p)?); if !mark(mut p, ",") { break } }; need(mut p, ")")? }
+    if is_plain && (ty.name == "timestamp" || ty.name == "time") { if words(mut p, "with time zone") { ty.name = "${ty.name}tz" } else { let _ = words(mut p, "without time zone") } }
+    if ty.name == "bpchar" && ty.mods.is_empty() { ty.mods.push(1) }
+    if ty.name == "float" && ty.mods.len() == 1 { ty.name = if ty.mods[0] < 25 { "float4" } else { "float8" }; ty.mods = [] }
+    while is_mark(p, "[") { p.i += 1; if !is_mark(p, "]") { let _ = whole(mut p)? }; need(mut p, "]")?; ty.is_list = true }
+    if word(mut p, "array") { ty.is_list = true }
+    ty
+}
+
+// Queries.
+
+priv fn with_of(mut p: Parser, mut is_recursive: bool) -> Vec<Cte> fails { Stop } {
+    let out: Vec<Cte> = []
+    if !word(mut p, "with") { return out }
+    is_recursive = word(mut p, "recursive")
+    while true {
+        let called = name(mut p)?
+        let columns = names_if_any(mut p)?
+        need_word(mut p, "as")?
+        if !words(mut p, "not materialized") { let _ = word(mut p, "materialized") }
+        need(mut p, "(")?
+        let it = statement(mut p)?
+        need(mut p, ")")?
+        out.push(Cte { name: called, columns, it })
+        if !mark(mut p, ",") { break }
+    }
+    out
+}
+
+fn select(mut p: Parser) -> Select fails { Stop } {
+    let is_recursive = false
+    let with = with_of(mut p, mut is_recursive)?
+    let out = combined(mut p, 0)?
+    // What follows belongs to the whole, and a part in brackets can have its own.
+    if !with.is_empty() || !is_plain_select(out) && (is_word(p, "order") || is_word(p, "limit") || is_word(p, "offset") || is_word(p, "fetch") || is_word(p, "for")) {
+        if !out.with.is_empty() || !is_plain_select(out) { out = Select { with, is_recursive, body: wrapped(out), order: [], limit: .None, offset: .None, locks: [] } }
+        else { out.with = with; out.is_recursive = is_recursive }
+    }
+    if is_word(p, "order") { out.order = order_by(mut p)? }
+    while true {
+        if word(mut p, "limit") { if !word(mut p, "all") { out.limit = .Some(expr(mut p)?) } }
+        else if word(mut p, "offset") { out.offset = .Some(expr(mut p)?); if !word(mut p, "rows") { let _ = word(mut p, "row") } }
+        else if word(mut p, "fetch") {
+            if !word(mut p, "first") { need_word(mut p, "next")? }
+            out.limit = .Some(if is_word(p, "row") || is_word(p, "rows") { .Number("1") } else { signed(mut p)? })
+            if !word(mut p, "rows") { need_word(mut p, "row")? }
+            need_word(mut p, "only")?
+        } else if word(mut p, "for") {
+            let strength: Strength = if word(mut p, "update") { .Update } else if words(mut p, "no key update") { .NoKeyUpdate } else if word(mut p, "share") { .Share } else if words(mut p, "key share") { .KeyShare } else { fail p.unexpected() }
+            let of: Vec<str> = []
+            if word(mut p, "of") { while true { of.push(name(mut p)?); if !mark(mut p, ",") { break } } }
+            let on_lock: OnLock = if word(mut p, "nowait") { .Fail } else if words(mut p, "skip locked") { .Skip } else { .Wait }
+            out.locks.push(LockBy { strength, of, on_lock })
+        } else { break }
+    }
+    out
+}
+priv fn is_plain_select(s: Select) -> bool { s.order.is_empty() && s.limit is .None && s.offset is .None && s.locks.is_empty() }
+/// A query with its own order as a part of another: it is a table then.
+priv fn wrapped(s: Select) -> Body {
+    if is_plain_select(s) && s.with.is_empty() { return s.body.clone() }
+    .Core(Core { distinct: false, distinct_on: [], items: [Item { it: .Star { of: [], at: 0 }, name: "" }], from: [.Query { query: s.clone(), alias: "*select*", columns: [], is_lateral: false }], where: .None, group: [], having: .None, windows: [] })
+}
+priv fn bare(move body: Body) -> Select { Select { with: [], is_recursive: false, body, order: [], limit: .None, offset: .None, locks: [] } }
+
+/// `UNION` and `EXCEPT` bind weaker than `INTERSECT`.
+priv fn combined(mut p: Parser, level: u64) -> Select fails { Stop } {
+    let left = if level == 0 { combined(mut p, 1)? } else { simple(mut p)? }
+    while true {
+        let op: SetOp = if level == 1 { if word(mut p, "intersect") { .Intersect } else { break } } else if word(mut p, "union") { .Union } else if word(mut p, "except") { .Except } else { break }
+        let all = word(mut p, "all")
+        if !all { let _ = word(mut p, "distinct") }
+        let right = if level == 0 { combined(mut p, 1)? } else { simple(mut p)? }
+        left = bare(.Set { op, all, left: [left], right: [right] })
+    }
+    left
+}
+
+priv fn simple(mut p: Parser) -> Select fails { Stop } {
+    if mark(mut p, "(") { let inner = select(mut p)?; need(mut p, ")")?; return inner }
+    if word(mut p, "values") {
+        let rows: Vec<Vec<Ast>> = []
+        while true { need(mut p, "(")?; rows.push(exprs(mut p)?); need(mut p, ")")?; if !mark(mut p, ",") { break } }
+        return bare(.Values(rows))
+    }
+    if word(mut p, "table") { let at = here(p); let t = named(mut p)?; return bare(.Core(Core { distinct: false, distinct_on: [], items: [Item { it: .Star { of: [], at }, name: "" }], from: [.Table { name: t, alias: "", columns: [] }], where: .None, group: [], having: .None, windows: [] })) }
+    need_word(mut p, "select")?
+    let c = Core { distinct: false, distinct_on: [], items: [], from: [], where: .None, group: [], having: .None, windows: [] }
+    if word(mut p, "distinct") { if word(mut p, "on") { need(mut p, "(")?; c.distinct_on = exprs(mut p)?; need(mut p, ")")? } else { c.distinct = true } } else { let _ = word(mut p, "all") }
+    if !is_word(p, "from") && !(p.all[p.i].token is .End) && !is_mark(p, ")") && !is_mark(p, ";") { c.items = items(mut p)? }
+    if word(mut p, "from") { c.from = froms(mut p)? }
+    if word(mut p, "where") { c.where = .Some(expr(mut p)?) }
+    if words(mut p, "group by") { c.group = exprs(mut p)? }
+    if word(mut p, "having") { c.having = .Some(expr(mut p)?) }
+    if word(mut p, "window") { while true { let called = name(mut p)?; need_word(mut p, "as")?; c.windows.push((called, window(mut p)?)); if !mark(mut p, ",") { break } } }
+    bare(.Core(c))
+}
+
+priv fn items(mut p: Parser) -> Vec<Item> fails { Stop } {
+    let out: Vec<Item> = []
+    while true {
+        let it = expr(mut p)?
+        let called = if word(mut p, "as") { any_name(mut p)? } else { name_or_none(mut p, " is isnull notnull ") ?? "" }
+        out.push(Item { it, name: called })
+        if !mark(mut p, ",") { break }
+    }
+    out
+}
+
+priv fn froms(mut p: Parser) -> Vec<From> fails { Stop } {
+    let out: Vec<From> = []
+    while true { out.push(joined(mut p)?); if !mark(mut p, ",") { break } }
+    out
+}
+priv fn joined(mut p: Parser) -> From fails { Stop } {
+    let left = source(mut p)?
+    while true {
+        let is_natural = word(mut p, "natural")
+        let kind: JoinKind = if words(mut p, "cross join") {
+            left = .Join { kind: .Inner, left, right: source(mut p)?, on: .None, using: [], is_natural: false }
+            continue
+        } else if word(mut p, "join") || words(mut p, "inner join") { .Inner } else if words(mut p, "left join") || words(mut p, "left outer join") { .Left }
+        else if words(mut p, "right join") || words(mut p, "right outer join") { .Right } else if words(mut p, "full join") || words(mut p, "full outer join") { .Full } else { break }
+        let right = source(mut p)?
+        // `a JOIN b JOIN c ON .. ON ..` nests to the right.
+        while !is_natural && !is_word(p, "on") && !is_word(p, "using") && (is_word(p, "join") || is_word(p, "inner") || is_word(p, "left") || is_word(p, "right") || is_word(p, "full")) { fail oops("0A000", "a join inside of a join needs brackets here") }
+        let using: Vec<str> = []
+        let on: Option<Ast> = .None
+        if !is_natural { if word(mut p, "using") { using = names(mut p)? } else { need_word(mut p, "on")?; on = .Some(expr(mut p)?) } }
+        left = .Join { kind, left, right, on, using, is_natural }
+    }
+    left
+}
+priv fn source(mut p: Parser) -> From fails { Stop } {
+    let is_lateral = word(mut p, "lateral")
+    if is_mark(p, "(") {
+        if is_query(p) {
+            let from = p.i
+            p.i += 1
+            let query: Option<Select> = try select(mut p)
+            if query is .Some(q) { if mark(mut p, ")") { let (alias, columns, _) = alias_of(mut p)?; return .Query { query: q.clone(), alias, columns, is_lateral } } }
+            // It can be a join that begins with a bracket. If not, this shows the error.
+            p.i = from + 1
+            if is_word(p, "select") || is_word(p, "with") || is_word(p, "values") { let _ = select(mut p)?; fail p.unexpected() }
+            p.i = from
+        }
+        p.i += 1
+        let inner = joined(mut p)?
+        need(mut p, ")")?
+        return inner
+    }
+    if words(mut p, "rows from") { fail oops("0A000", "ROWS FROM is not supported here") }
+    let _ = word(mut p, "only")
+    let from = p.i
+    let at = here(p)
+    let t = named(mut p)?
+    if is_mark(p, "(") {
+        p.i = from
+        let it = name_or_call(mut p, at)?
+        let has_count = words(mut p, "with ordinality")
+        let (alias, columns, types) = alias_of(mut p)?
+        return .Call { calls: [it], alias, columns, has_count, types }
+    }
+    let _ = mark(mut p, "*")
+    let (alias, columns, _) = alias_of(mut p)?
+    .Table { name: t, alias, columns }
+}
+/// `AS t (a, b)`, or `AS t (a int, b text)` after a function.
+priv fn alias_of(mut p: Parser) -> (str, Vec<str>, Vec<TypeName>) fails { Stop } {
+    let types: Vec<TypeName> = []
+    let alias = if word(mut p, "as") { if is_mark(p, "(") { "" } else { any_name(mut p)? } } else { name_or_none(mut p, JOINS) ?? return ("", [], types) }
+    let columns: Vec<str> = []
+    if mark(mut p, "(") {
+        while true { columns.push(name(mut p)?); if !is_mark(p, ",") && !is_mark(p, ")") { types.push(type_name(mut p)?) }; if !mark(mut p, ",") { break } }
+        need(mut p, ")")?
+    }
+    (alias, columns, types)
+}
+
+// Statements.
+
+fn statement(mut p: Parser) -> Statement fails { Stop } {
+    if is_word(p, "with") {
+        // `WITH ... INSERT` and the like.
+        let from = p.i
+        let is_recursive = false
+        let with = with_of(mut p, mut is_recursive)?
+        if is_word(p, "insert") || is_word(p, "update") || is_word(p, "delete") {
+            let it = change(mut p)?
+            match it {
+                .Insert(s) => { let s2 = s.clone(); s2.with = with; return .Insert(s2) }
+                .Update(s) => { let s2 = s.clone(); s2.with = with; return .Update(s2) }
+                .Delete(s) => { let s2 = s.clone(); s2.with = with; return .Delete(s2) }
+                _ => {}
+            }
+        }
+        p.i = from
+    }
+    if is_mark(p, "(") || is_word(p, "select") || is_word(p, "with") || is_word(p, "values") || is_word(p, "table") { return .Select(select(mut p)?) }
+    if is_word(p, "insert") || is_word(p, "update") || is_word(p, "delete") { return change(mut p)? }
+    if word(mut p, "create") { return create(mut p)? }
+    if words(mut p, "alter table") { return alter(mut p)? }
+    if words(mut p, "alter type") { let t = named(mut p)?; if words(mut p, "add value") { let if_missing = words(mut p, "if not exists"); let label = text(mut p)?; if !(p.all[p.i].token is .End) && !is_mark(p, ";") { fail oops("0A000", "ALTER TYPE ... ADD VALUE adds only at the end here") }; return .AddLabel { name: t, label, if_missing } }; fail oops("0A000", "ALTER TYPE does only ADD VALUE here") }
+    if word(mut p, "drop") { return drop_of(mut p)? }
+    if word(mut p, "truncate") {
+        let _ = word(mut p, "table")
+        let tables: Vec<Named> = []
+        while true { let _ = word(mut p, "only"); tables.push(named(mut p)?); if !mark(mut p, ",") { break } }
+        let restarts = words(mut p, "restart identity")
+        if !restarts { let _ = words(mut p, "continue identity") }
+        let cascades = word(mut p, "cascade")
+        if !cascades { let _ = word(mut p, "restrict") }
+        return .Truncate { tables, restarts, cascades }
+    }
+    if word(mut p, "begin") || words(mut p, "start transaction") { if !word(mut p, "work") { let _ = word(mut p, "transaction") }; return .Begin(modes(mut p)?) }
+    if word(mut p, "commit") || word(mut p, "end") { if words(mut p, "and chain") { fail oops("0A000", "AND CHAIN is not supported here") }; if !word(mut p, "work") { let _ = word(mut p, "transaction") }; return .Commit }
+    if word(mut p, "abort") { if !word(mut p, "work") { let _ = word(mut p, "transaction") }; return .Rollback }
+    if word(mut p, "rollback") {
+        if !word(mut p, "work") { let _ = word(mut p, "transaction") }
+        if word(mut p, "to") { let _ = word(mut p, "savepoint"); return .RollbackTo(name(mut p)?) }
+        return .Rollback
+    }
+    if word(mut p, "savepoint") { return .Savepoint(name(mut p)?) }
+    if word(mut p, "release") { let _ = word(mut p, "savepoint"); return .Release(name(mut p)?) }
+    if word(mut p, "set") { return set_of(mut p)? }
+    if word(mut p, "show") { if words(mut p, "transaction isolation level") { return .Show("transaction_isolation") }; if words(mut p, "time zone") { return .Show("timezone") }; return .Show(setting_name(mut p)?) }
+    if word(mut p, "reset") { if word(mut p, "all") { return .Reset("") }; return .Reset(setting_name(mut p)?) }
+    if word(mut p, "discard") { let _ = any_name(mut p)?; return .Nothing("DISCARD ALL") }
+    if word(mut p, "lock") {
+        let _ = word(mut p, "table")
+        let tables: Vec<Named> = []
+        while true { let _ = word(mut p, "only"); tables.push(named(mut p)?); if !mark(mut p, ",") { break } }
+        let mode = "access exclusive"
+        if word(mut p, "in") { mode = any_name(mut p)?; while !word(mut p, "mode") { mode = "${mode} ${any_name(mut p)?}" } }
+        return .Lock { tables, mode, no_wait: word(mut p, "nowait") }
+    }
+    if word(mut p, "prepare") {
+        let called = name(mut p)?
+        let types: Vec<TypeName> = []
+        if mark(mut p, "(") { while true { types.push(type_name(mut p)?); if !mark(mut p, ",") { break } }; need(mut p, ")")? }
+        need_word(mut p, "as")?
+        return .Prepare { name: called, types, it: [statement(mut p)?] }
+    }
+    if word(mut p, "execute") { let called = name(mut p)?; let args: Vec<Ast> = []; if mark(mut p, "(") { args = exprs(mut p)?; need(mut p, ")")? }; return .Execute { name: called, args } }
+    if word(mut p, "deallocate") { let _ = word(mut p, "prepare"); if word(mut p, "all") { return .Deallocate("") }; return .Deallocate(name(mut p)?) }
+    if word(mut p, "listen") { return .Listen(name(mut p)?) }
+    if word(mut p, "unlisten") { if mark(mut p, "*") { return .Unlisten("") }; return .Unlisten(name(mut p)?) }
+    if word(mut p, "notify") { let channel = name(mut p)?; let payload = if mark(mut p, ",") { text(mut p)? } else { "" }; return .Notify { channel, payload } }
+    // What only helps a database on a real disk, or says who may do what.
+    for (first, answer) in [("analyze", "ANALYZE"), ("vacuum", "VACUUM"), ("reindex", "REINDEX"), ("comment", "COMMENT"), ("grant", "GRANT"), ("revoke", "REVOKE"), ("cluster", "CLUSTER"), ("checkpoint", "CHECKPOINT")] {
+        if word(mut p, first) { skip(mut p); return .Nothing(answer.clone()) }
+    }
+    if words(mut p, "alter default") || words(mut p, "alter sequence") || words(mut p, "alter schema") || words(mut p, "alter database") || words(mut p, "alter role") || words(mut p, "alter extension") { skip(mut p); return .Nothing("ALTER") }
+    for w in ["copy", "do", "declare", "fetch", "move", "close", "explain", "merge", "call", "alter", "refresh", "security", "import"] { if is_word(p, w) { fail oops("0A000", "${std.text.upper(w)} is not supported here") } }
+    fail p.unexpected()
+}
+priv fn skip(mut p: Parser) { while !(p.all[p.i].token is .End) && !is_mark(p, ";") { p.i += 1 } }
+
+priv fn modes(mut p: Parser) -> Vec<(str, str)> fails { Stop } {
+    let out: Vec<(str, str)> = []
+    while true {
+        if words(mut p, "isolation level") {
+            let level = any_name(mut p)?
+            if level == "read" || level == "repeatable" { level = "${level} ${any_name(mut p)?}" }
+            out.push(("isolation", level))
+        } else if words(mut p, "read only") { out.push(("read_only", "on")) } else if words(mut p, "read write") { out.push(("read_only", "off")) }
+        else if words(mut p, "not deferrable") || word(mut p, "deferrable") {} else { break }
+        let _ = mark(mut p, ",")
+    }
+    out
+}
+priv fn setting_name(mut p: Parser) -> str fails { Stop } { let out = any_name(mut p)?; while mark(mut p, ".") { out = "${out}.${any_name(mut p)?}" }; out }
+priv fn set_of(mut p: Parser) -> Statement fails { Stop } {
+    if words(mut p, "session characteristics as transaction") { return .Set { name: "default_transaction_isolation", value: (modes(mut p)?)[0].1.clone(), is_local: false } }
+    if word(mut p, "transaction") { return .SetTransaction(modes(mut p)?) }
+    if word(mut p, "constraints") { skip(mut p); return .Nothing("SET CONSTRAINTS") }
+    let is_local = word(mut p, "local")
+    if !is_local { let _ = word(mut p, "session") }
+    let called = if words(mut p, "time zone") { "timezone" } else if word(mut p, "names") { "client_encoding" } else if word(mut p, "role") { "role" } else { let s = setting_name(mut p)?; if !mark(mut p, "=") { need_word(mut p, "to")? }; s }
+    let values: Vec<str> = []
+    while true {
+        let sign = if mark(mut p, "-") { "-" } else { "" }
+        let value = match p.all[p.i].token { .Word(w) | .Quoted(w) | .Text(w) | .Number(w) => "${sign}${w}", _ => fail p.unexpected() }
+        values.push(value)
+        p.i += 1
+        if !mark(mut p, ",") { break }
+    }
+    .Set { name: called, value: std.text.join(values, ", "), is_local }
+}
+
+priv fn change(mut p: Parser) -> Statement fails { Stop } {
+    if words(mut p, "insert into") {
+        let s = Insert { table: named(mut p)?, alias: "", columns: [], source: .None, conflict: .None, returning: [], with: [], is_overriding: false }
+        if word(mut p, "as") { s.alias = name(mut p)? }
+        if is_mark(p, "(") && !is_query(p) { s.columns = names(mut p)? }
+        if words(mut p, "overriding system value") || words(mut p, "overriding user value") { s.is_overriding = true }
+        if !words(mut p, "default values") { s.source = .Some(select(mut p)?) }
+        if words(mut p, "on conflict") {
+            let c = Conflict { columns: [], constraint: "", where: .None, set: .None, set_where: .None }
+            if words(mut p, "on constraint") { c.constraint = name(mut p)? }
+            else if mark(mut p, "(") { c.columns = exprs(mut p)?; need(mut p, ")")?; if word(mut p, "where") { c.where = .Some(expr(mut p)?) } }
+            if !words(mut p, "do nothing") {
+                if !words(mut p, "do update set") { fail p.unexpected() }
+                c.set = .Some(sets(mut p)?)
+                if word(mut p, "where") { c.set_where = .Some(expr(mut p)?) }
+            }
+            s.conflict = .Some(c)
+        }
+        if word(mut p, "returning") { s.returning = items(mut p)? }
+        return .Insert(s)
+    }
+    if word(mut p, "update") {
+        let _ = word(mut p, "only")
+        let s = Update { table: named(mut p)?, alias: "", set: [], from: [], where: .None, returning: [], with: [] }
+        s.alias = if word(mut p, "as") { name(mut p)? } else { name_or_none(mut p, " set ") ?? "" }
+        need_word(mut p, "set")?
+        s.set = sets(mut p)?
+        if word(mut p, "from") { s.from = froms(mut p)? }
+        if word(mut p, "where") { s.where = .Some(expr(mut p)?) }
+        if word(mut p, "returning") { s.returning = items(mut p)? }
+        return .Update(s)
+    }
+    if !words(mut p, "delete from") { fail p.unexpected() }
+    let _ = word(mut p, "only")
+    let s = Delete { table: named(mut p)?, alias: "", using: [], where: .None, returning: [], with: [] }
+    s.alias = if word(mut p, "as") { name(mut p)? } else { name_or_none(mut p, "") ?? "" }
+    if word(mut p, "using") { s.using = froms(mut p)? }
+    if word(mut p, "where") { s.where = .Some(expr(mut p)?) }
+    if word(mut p, "returning") { s.returning = items(mut p)? }
+    .Delete(s)
+}
+priv fn sets(mut p: Parser) -> Vec<SetBy> fails { Stop } {
+    let out: Vec<SetBy> = []
+    while true {
+        let columns = if is_mark(p, "(") { names(mut p)? } else { let c: Vec<str> = [name(mut p)?]; c }
+        if is_mark(p, "[") || is_mark(p, ".") { fail oops("0A000", "SET of a part of a column is not supported here") }
+        need(mut p, "=")?
+        out.push(SetBy { columns, it: expr(mut p)? })
+        if !mark(mut p, ",") { break }
+    }
+    out
+}
+
+priv fn source_text(p: Parser, from: u64) -> str { p.sql[p.all[from].at..p.all[p.i - 1].end].clone() }
+
+priv fn on_ref(mut p: Parser) -> OnRef fails { Stop } {
+    if words(mut p, "no action") { .Nothing } else if word(mut p, "restrict") { .Restrict } else if word(mut p, "cascade") { .Cascade } else if words(mut p, "set null") { .SetNull } else if words(mut p, "set default") { .SetDefault } else { fail p.unexpected() }
+}
+priv fn references(mut p: Parser, columns: Vec<str>) -> Constraint fails { Stop } {
+    let table = named(mut p)?
+    let others = names_if_any(mut p)?
+    let on_delete: OnRef = .Nothing
+    let on_update: OnRef = .Nothing
+    let is_deferred = false
+    while true {
+        if words(mut p, "on delete") { on_delete = on_ref(mut p)? } else if words(mut p, "on update") { on_update = on_ref(mut p)? }
+        else if words(mut p, "match simple") || words(mut p, "not deferrable") || word(mut p, "deferrable") || words(mut p, "initially immediate") || words(mut p, "not valid") {} else if words(mut p, "initially deferred") { is_deferred = true } else { break }
+    }
+    .Foreign { columns: columns.clone(), table, others, on_delete, on_update, is_deferred }
+}
+/// A constraint of a whole table, or `.None` if the next word begins none.
+priv fn table_constraint(mut p: Parser) -> Option<NamedConstraint> fails { Stop } {
+    let called = if word(mut p, "constraint") { name(mut p)? } else { "" }
+    let it: Constraint = if words(mut p, "primary key") { .Unique { columns: names(mut p)?, is_primary: true, nulls_are_equal: false } }
+        else if word(mut p, "unique") { let same = words(mut p, "nulls not distinct"); if !same { let _ = words(mut p, "nulls distinct") }; .Unique { columns: names(mut p)?, is_primary: false, nulls_are_equal: same } }
+        else if is_word(p, "check") && is_mark_at(p, 1, "(") { check_of(mut p)? }
+        else if words(mut p, "foreign key") { let columns = names(mut p)?; need_word(mut p, "references")?; references(mut p, columns)? }
+        else if is_word(p, "exclude") { fail oops("0A000", "EXCLUDE is not supported here") }
+        else if called != "" { fail p.unexpected() } else { return .None }
+    let _ = words(mut p, "not valid")
+    .Some(NamedConstraint { name: called, it })
+}
+priv fn check_of(mut p: Parser) -> Constraint fails { Stop } {
+    p.i += 1
+    let from = p.i
+    need(mut p, "(")?
+    let it = expr(mut p)?
+    need(mut p, ")")?
+    .Check { it, text: source_text(p, from) }
+}
+
+priv fn column_def(mut p: Parser, mut constraints: Vec<NamedConstraint>) -> ColumnDef fails { Stop } {
+    let at = here(p)
+    let c = ColumnDef { name: name(mut p)?, ty: type_name(mut p)?, at }
+    while true {
+        let called = if word(mut p, "constraint") { name(mut p)? } else { "" }
+        if words(mut p, "not null") { c.is_required = true } else if word(mut p, "null") {}
+        else if word(mut p, "default") { let from = p.i; c.default = .Some(operation(mut p)?); c.default_text = source_text(p, from) }
+        else if words(mut p, "primary key") { constraints.push(NamedConstraint { name: called, it: .Unique { columns: [c.name.clone()], is_primary: true, nulls_are_equal: false } }) }
+        else if word(mut p, "unique") { constraints.push(NamedConstraint { name: called, it: .Unique { columns: [c.name.clone()], is_primary: false, nulls_are_equal: words(mut p, "nulls not distinct") } }) }
+        else if is_word(p, "check") { constraints.push(NamedConstraint { name: called, it: check_of(mut p)? }) }
+        else if word(mut p, "references") { constraints.push(NamedConstraint { name: called, it: references(mut p, [c.name.clone()])? }) }
+        else if word(mut p, "generated") {
+            let always = word(mut p, "always")
+            if !always && !words(mut p, "by default") { fail p.unexpected() }
+            need_word(mut p, "as")?
+            if word(mut p, "identity") {
+                c.identity = .Some(always)
+                c.is_required = true
+                if mark(mut p, "(") { while !mark(mut p, ")") { if p.all[p.i].token is .End { fail p.unexpected() }; p.i += 1 } }
+            } else {
+                need(mut p, "(")?
+                c.generated = .Some(expr(mut p)?)
+                need(mut p, ")")?
+                if !word(mut p, "stored") { fail oops("0A000", "a generated column has to be STORED here") }
+            }
+        }
+        else if word(mut p, "collate") { let _ = named(mut p)? }
+        else { break }
+    }
+    c
+}
+
+priv fn create(mut p: Parser) -> Statement fails { Stop } {
+    let replaces = words(mut p, "or replace")
+    for w in ["temporary", "temp", "unlogged"] { let _ = word(mut p, w) }
+    if word(mut p, "table") {
+        let if_missing = words(mut p, "if not exists")
+        let called = named(mut p)?
+        let columns: Vec<ColumnDef> = []
+        let constraints: Vec<NamedConstraint> = []
+        if word(mut p, "as") { return .CreateTable { name: called, columns, constraints, if_missing, from: .Some(select(mut p)?) } }
+        need(mut p, "(")?
+        while !is_mark(p, ")") {
+            if is_word(p, "like") { fail oops("0A000", "LIKE in CREATE TABLE is not supported here") }
+            if table_constraint(mut p)? is .Some(c) { constraints.push(c.clone()) } else { columns.push(column_def(mut p, mut constraints)?) }
+            if !mark(mut p, ",") { break }
+        }
+        need(mut p, ")")?
+        if is_word(p, "partition") || is_word(p, "inherits") { fail p.unexpected() }
+        if word(mut p, "with") { need(mut p, "(")?; while !mark(mut p, ")") { if p.all[p.i].token is .End { fail p.unexpected() }; p.i += 1 } }
+        return .CreateTable { name: called, columns, constraints, if_missing, from: .None }
+    }
+    let is_unique = word(mut p, "unique")
+    if word(mut p, "index") {
+        let _ = word(mut p, "concurrently")
+        let if_missing = words(mut p, "if not exists")
+        let called = if is_word(p, "on") { "" } else { named(mut p)?.name }
+        need_word(mut p, "on")?
+        let _ = word(mut p, "only")
+        let table = named(mut p)?
+        if word(mut p, "using") { let _ = name(mut p)? }
+        need(mut p, "(")?
+        let keys: Vec<Ast> = []
+        while true {
+            keys.push(operation(mut p)?)
+            // The kind of operators, such as `text_pattern_ops`.
+            let _ = name_or_none(mut p, " asc desc nulls ")
+            if !word(mut p, "asc") { let _ = word(mut p, "desc") }
+            if word(mut p, "nulls") { p.i += 1 }
+            if !mark(mut p, ",") { break }
+        }
+        need(mut p, ")")?
+        if word(mut p, "include") { let _ = names(mut p)? }
+        let nulls_are_equal = words(mut p, "nulls not distinct")
+        if word(mut p, "with") { need(mut p, "(")?; while !mark(mut p, ")") { if p.all[p.i].token is .End { fail p.unexpected() }; p.i += 1 } }
+        return .CreateIndex { name: called, table, keys, where: if word(mut p, "where") { .Some(expr(mut p)?) } else { .None }, is_unique, if_missing, nulls_are_equal }
+    }
+    if word(mut p, "schema") { let if_missing = words(mut p, "if not exists"); let called = name(mut p)?; if word(mut p, "authorization") { let _ = name(mut p)? }; return .CreateSchema { name: called, if_missing } }
+    if word(mut p, "sequence") {
+        let if_missing = words(mut p, "if not exists")
+        let called = named(mut p)?
+        let start: Option<i64> = .None
+        let step: i64 = 1
+        while true {
+            if word(mut p, "start") { let _ = word(mut p, "with"); start = .Some(whole(mut p)?) } else if word(mut p, "increment") { let _ = word(mut p, "by"); step = whole(mut p)? }
+            else if words(mut p, "no minvalue") || words(mut p, "no maxvalue") || words(mut p, "no cycle") || words(mut p, "owned by none") {} else if word(mut p, "minvalue") || word(mut p, "maxvalue") || word(mut p, "cache") { let _ = whole(mut p)? }
+            else if word(mut p, "as") { let _ = type_name(mut p)? } else { break }
+        }
+        return .CreateSequence { name: called, start: start ?? 1, step, if_missing }
+    }
+    if word(mut p, "type") {
+        let called = named(mut p)?
+        need_word(mut p, "as")?
+        if !word(mut p, "enum") { fail oops("0A000", "CREATE TYPE makes only enums here") }
+        need(mut p, "(")?
+        let labels: Vec<str> = []
+        while !is_mark(p, ")") { labels.push(text(mut p)?); if !mark(mut p, ",") { break } }
+        need(mut p, ")")?
+        return .CreateEnum { name: called, labels }
+    }
+    if word(mut p, "view") { let called = named(mut p)?; let columns = names_if_any(mut p)?; need_word(mut p, "as")?; return .CreateView { name: called, columns, query: select(mut p)?, replaces } }
+    if word(mut p, "extension") { skip(mut p); return .Nothing("CREATE EXTENSION") }
+    for w in ["function", "procedure", "trigger", "materialized", "domain", "policy", "role", "user", "database", "rule", "publication"] { if is_word(p, w) { fail oops("0A000", "CREATE ${std.text.upper(w)} is not supported here") } }
+    fail p.unexpected()
+}
+
+priv fn drop_of(mut p: Parser) -> Statement fails { Stop } {
+    let kind = any_name(mut p)?
+    if !" table index sequence schema type view extension function trigger materialized ".contains(" ${kind} ") { p.i -= 1; fail p.unexpected() }
+    if kind == "materialized" { need_word(mut p, "view")?; kind = "view" }
+    if kind == "index" { let _ = word(mut p, "concurrently") }
+    let if_exists = words(mut p, "if exists")
+    if kind == "extension" { skip(mut p); return .Nothing("DROP EXTENSION") }
+    if kind == "function" || kind == "trigger" { if if_exists { skip(mut p); return .Nothing("DROP ${std.text.upper(kind)}") }; fail oops("0A000", "there are no functions and triggers here") }
+    let list: Vec<Named> = []
+    while true { list.push(named(mut p)?); if !mark(mut p, ",") { break } }
+    let cascades = word(mut p, "cascade")
+    if !cascades { let _ = word(mut p, "restrict") }
+    .Drop { kind, names: list, if_exists, cascades }
+}
+
+priv fn alter(mut p: Parser) -> Statement fails { Stop } {
+    let if_exists = words(mut p, "if exists")
+    let _ = word(mut p, "only")
+    let called = named(mut p)?
+    let changes: Vec<Alter> = []
+    while true {
+        let change: Alter = if word(mut p, "add") {
+            if table_constraint(mut p)? is .Some(c) { .AddConstraint(c.clone()) } else {
+                let _ = word(mut p, "column")
+                let if_missing = words(mut p, "if not exists")
+                let constraints: Vec<NamedConstraint> = []
+                .AddColumn { column: column_def(mut p, mut constraints)?, constraints, if_missing }
+            }
+        } else if words(mut p, "drop constraint") { let there = words(mut p, "if exists"); let c = name(mut p)?; let _ = word(mut p, "cascade"); .DropConstraint { name: c, if_exists: there } }
+        else if word(mut p, "drop") { let _ = word(mut p, "column"); let there = words(mut p, "if exists"); let c = name(mut p)?; let _ = word(mut p, "cascade"); .DropColumn { name: c, if_exists: there } }
+        else if words(mut p, "rename to") { .Rename(name(mut p)?) }
+        else if words(mut p, "rename constraint") { let from = name(mut p)?; need_word(mut p, "to")?; .RenameConstraint { from, to: name(mut p)? } }
+        else if word(mut p, "rename") { let _ = word(mut p, "column"); let from = name(mut p)?; need_word(mut p, "to")?; .RenameColumn { from, to: name(mut p)? } }
+        else if word(mut p, "alter") {
+            let _ = word(mut p, "column")
+            let column = name(mut p)?
+            if words(mut p, "set not null") { .SetRequired { column, is_required: true } } else if words(mut p, "drop not null") { .SetRequired { column, is_required: false } }
+            else if words(mut p, "set default") { let from = p.i; let it = operation(mut p)?; .SetDefault { column, it: .Some(it), text: source_text(p, from) } }
+            else if words(mut p, "drop default") { .SetDefault { column, it: .None, text: "" } }
+            else if words(mut p, "set data type") || word(mut p, "type") { let ty = type_name(mut p)?; .SetType { column, ty, using: if word(mut p, "using") { .Some(expr(mut p)?) } else { .None } } }
+            else { fail p.unexpected() }
+        } else if word(mut p, "owner") || word(mut p, "enable") || word(mut p, "disable") || word(mut p, "set") || word(mut p, "validate") || word(mut p, "replica") { while !is_mark(p, ",") && !is_mark(p, ";") && !(p.all[p.i].token is .End) { p.i += 1 }; .Nothing }
+        else { fail p.unexpected() }
+        changes.push(change)
+        if !mark(mut p, ",") { break }
+    }
+    .AlterTable { name: called, if_exists, changes }
+}

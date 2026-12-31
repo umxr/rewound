@@ -1,0 +1,300 @@
+/// `numeric`: decimal numbers of any size. The scale of each result is the one that PostgreSQL gives.
+namespace postgres
+
+/// `mag / 10^scale`, with nine decimal digits in each limb, the lowest first. Without limbs it is 0.
+@derive(Eq)
+pub struct Num { neg: bool, mag: Vec<u32>, scale: u64, is_nan: bool = false }
+
+priv const LIMB: u64 = 1_000_000_000
+
+fn Num.from_i64(n: i64) -> Num {
+    let left = n.unsigned_abs()
+    let mag: Vec<u32> = []
+    while left > 0 { mag.push((left % LIMB).to_u32()); left /= LIMB }
+    Num { neg: n < 0, mag, scale: 0 }
+}
+fn Num.nan() -> Num { Num { neg: false, mag: [], scale: 0, is_nan: true } }
+fn Num.is_zero(n: Num) -> bool { n.mag.is_empty() && !n.is_nan }
+
+priv fn trim_mag(mut a: Vec<u32>) { while a.len() > 0 && a[a.len() - 1] == 0 { a.truncate(a.len() - 1) } }
+
+priv fn cmp_mag(a: [u32], b: [u32]) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    let i = a.len()
+    while i > 0 { i -= 1; if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    .Equal
+}
+
+priv fn add_mag(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let carry: u64 = 0
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let sum = carry + (if i < a.len() { a[i].to_u64() } else { 0 }) + (if i < b.len() { b[i].to_u64() } else { 0 })
+        out.push((sum % LIMB).to_u32())
+        carry = sum / LIMB
+    }
+    if carry > 0 { out.push(carry.to_u32()) }
+    out
+}
+
+/// `a - b`, for `a >= b`.
+priv fn sub_mag(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let less = borrow + (if i < b.len() { b[i].to_u64() } else { 0 })
+        let have = a[i].to_u64()
+        if have >= less { out.push((have - less).to_u32()); borrow = 0 } else { out.push((have + LIMB - less).to_u32()); borrow = 1 }
+    }
+    trim_mag(mut out)
+    out
+}
+
+priv fn mul_mag(a: [u32], b: [u32]) -> Vec<u32> {
+    let out = Vec.filled<u32>(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let sum = a[i].to_u64() * b[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = (sum % LIMB).to_u32()
+            carry = sum / LIMB
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    trim_mag(mut out)
+    out
+}
+
+/// The quotient and the rest of a division by one limb.
+priv fn div_limb(a: [u32], by: u64) -> (Vec<u32>, u64) {
+    let out = Vec.filled<u32>(a.len(), 0)
+    let rest: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let have = rest * LIMB + a[i].to_u64()
+        out[i] = (have / by).to_u32()
+        rest = have % by
+    }
+    trim_mag(mut out)
+    (out, rest)
+}
+
+/// Long division. `b` is not 0.
+priv fn div_mag(a: [u32], b: [u32]) -> (Vec<u32>, Vec<u32>) {
+    if b.len() == 1 {
+        let (q, r) = div_limb(a, b[0].to_u64())
+        return (q, if r == 0 { [] } else { [r.to_u32()] })
+    }
+    let quotient = Vec.filled<u32>(a.len(), 0)
+    let rest: Vec<u32> = []
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let shifted: Vec<u32> = [a[i]]
+        for limb in rest { shifted.push(limb) }
+        trim_mag(mut shifted)
+        // The digit by halving: there are 30 steps for each limb, and numbers here are short.
+        let low: u64 = 0
+        let high: u64 = LIMB
+        while high - low > 1 {
+            let mid = (low + high) / 2
+            let tried = mul_mag(b, [mid.to_u32()])
+            if cmp_mag(tried, shifted) is .Greater { high = mid } else { low = mid }
+        }
+        quotient[i] = low.to_u32()
+        rest = if low == 0 { shifted } else { sub_mag(shifted, mul_mag(b, [low.to_u32()])) }
+    }
+    trim_mag(mut quotient)
+    (quotient, rest)
+}
+
+priv fn pow10_mag(n: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(n / 9, 0)
+    let top: u32 = 1
+    for _ in 0..n % 9 { top *= 10 }
+    out.push(top)
+    out
+}
+
+/// The same value with a larger scale.
+priv fn widen(n: Num, scale: u64) -> Vec<u32> { if scale <= n.scale || n.mag.is_empty() { n.mag.clone() } else { mul_mag(n.mag, pow10_mag(scale - n.scale)) } }
+
+fn Num.neg(n: Num) -> Num { Num { neg: !n.neg && !n.mag.is_empty(), ..n.clone() } }
+
+/// NaN is equal to itself and larger than all others, as PostgreSQL sorts it.
+fn Num.compare(a: Num, b: Num) -> Ordering {
+    if a.is_nan || b.is_nan { return a.is_nan.cmp(b.is_nan) }
+    if a.neg != b.neg { return if a.neg { .Less } else { .Greater } }
+    let scale = std.num.max(a.scale, b.scale)
+    let order = cmp_mag(widen(a, scale), widen(b, scale))
+    if a.neg { order.reverse() } else { order }
+}
+
+fn Num.add(a: Num, b: Num) -> Num {
+    if a.is_nan || b.is_nan { return Num.nan() }
+    let scale = std.num.max(a.scale, b.scale)
+    let (x, y) = (widen(a, scale), widen(b, scale))
+    if a.neg == b.neg { return Num { neg: a.neg, mag: add_mag(x, y), scale } }
+    match cmp_mag(x, y) {
+        .Equal => Num { neg: false, mag: [], scale },
+        .Greater => Num { neg: a.neg, mag: sub_mag(x, y), scale },
+        .Less => Num { neg: b.neg, mag: sub_mag(y, x), scale },
+    }
+}
+fn Num.sub(a: Num, b: Num) -> Num { a.add(b.neg()) }
+fn Num.mul(a: Num, b: Num) -> Num {
+    if a.is_nan || b.is_nan { return Num.nan() }
+    let mag = mul_mag(a.mag, b.mag)
+    Num { neg: a.neg != b.neg && !mag.is_empty(), mag, scale: a.scale + b.scale }
+}
+
+/// The weight and the first digit of a number when it is written with base 10,000, as PostgreSQL stores it.
+priv fn shape(n: Num) -> (i64, u64) {
+    if n.mag.is_empty() { return (0, 0) }
+    let digits = mag_text(n.mag)
+    // The place of the first digit: 0 is that of the ones.
+    let top = digits.len().to_i64() - 1 - n.scale.to_i64()
+    let weight = std.i64.div_floor(top, 4)
+    let count = (top - weight * 4 + 1).to_u64()
+    let first: u64 = 0
+    for i in 0..count { first = first * 10 + (if i < digits.len() { (digits.byte(i) - '0').to_u64() } else { 0 }) }
+    (weight, first)
+}
+
+/// `a / b` has at least 16 digits that count. `b` is not 0.
+fn Num.div(a: Num, b: Num) -> Num {
+    if a.is_nan || b.is_nan { return Num.nan() }
+    let (weight_a, first_a) = shape(a)
+    let (weight_b, first_b) = shape(b)
+    let weight = weight_a - weight_b
+    if first_a <= first_b { weight -= 1 }
+    let wanted = 16 - weight * 4
+    let scale = std.num.min(std.num.max(std.num.max(a.scale, b.scale).to_i64(), wanted), 1000).to_u64()
+    a.div_at(b, scale)
+}
+
+fn Num.div_at(a: Num, b: Num, scale: u64) -> Num {
+    // One digit more, to round.
+    let (top, bottom) = if scale + 1 + b.scale >= a.scale { (mul_mag(a.mag, pow10_mag(scale + 1 + b.scale - a.scale)), b.mag.clone()) }
+        else { (a.mag.clone(), mul_mag(b.mag, pow10_mag(a.scale - scale - 1 - b.scale))) }
+    let (quotient, _) = div_mag(top, bottom)
+    Num { neg: a.neg != b.neg && !quotient.is_empty(), mag: quotient, scale: scale + 1 }.round(scale.to_i64())
+}
+
+/// What is left of `a` after whole times `b`, with the sign of `a`.
+fn Num.rem(a: Num, b: Num) -> Num {
+    if a.is_nan || b.is_nan { return Num.nan() }
+    let scale = std.num.max(a.scale, b.scale)
+    let (_, rest) = div_mag(widen(a, scale), widen(b, scale))
+    Num { neg: a.neg && !rest.is_empty(), mag: rest, scale }
+}
+
+/// Half goes away from 0. A negative `scale` rounds to tens and hundreds.
+fn Num.round(n: Num, scale: i64) -> Num {
+    if n.is_nan { return n.clone() }
+    if scale >= n.scale.to_i64() { return Num { neg: n.neg, mag: widen(n, scale.to_u64()), scale: scale.to_u64(), is_nan: false } }
+    let by = pow10_mag((n.scale.to_i64() - scale).to_u64())
+    let (quotient, rest) = div_mag(n.mag, by)
+    let mag = if cmp_mag(add_mag(rest, rest), by) is .Less { quotient } else { add_mag(quotient, [1]) }
+    if scale < 0 { mag = mul_mag(mag, pow10_mag((-scale).to_u64())) }
+    Num { neg: n.neg && !mag.is_empty(), mag, scale: std.num.max(scale, 0).to_u64() }
+}
+fn Num.trunc(n: Num, scale: i64) -> Num {
+    if n.is_nan { return n.clone() }
+    if scale >= n.scale.to_i64() { return n.round(scale) }
+    let (mag, _) = div_mag(n.mag, pow10_mag((n.scale.to_i64() - scale).to_u64()))
+    if scale < 0 { mag = mul_mag(mag, pow10_mag((-scale).to_u64())) }
+    Num { neg: n.neg && !mag.is_empty(), mag, scale: std.num.max(scale, 0).to_u64() }
+}
+fn Num.floor(n: Num) -> Num { let cut = n.trunc(0); if n.neg && !(cut.compare(n) is .Equal) { cut.sub(Num.from_i64(1)) } else { cut } }
+fn Num.ceil(n: Num) -> Num { let cut = n.trunc(0); if !n.neg && !(cut.compare(n) is .Equal) { cut.add(Num.from_i64(1)) } else { cut } }
+
+/// How many digits are before the point, 0 for less than 1.
+fn Num.whole_digits(n: Num) -> u64 { if n.mag.is_empty() { return 0 }; let len = mag_text(n.mag).len(); if len > n.scale { len - n.scale } else { 0 } }
+
+priv fn mag_text(mag: [u32]) -> str {
+    if mag.len() == 0 { return "0" }
+    let out = "${mag[mag.len() - 1]}"
+    let i = mag.len() - 1
+    while i > 0 {
+        i -= 1
+        let part = "${mag[i]}"
+        for _ in part.len()..9 { out.push("0") }
+        out.push(part)
+    }
+    out
+}
+
+fn Num.to_text(n: Num) -> str {
+    if n.is_nan { return "NaN" }
+    let digits = mag_text(n.mag)
+    while digits.len() <= n.scale { digits = "0${digits}" }
+    let point = digits.len() - n.scale
+    let out = if n.neg { "-" } else { "" }
+    out.push(digits[0..point])
+    if n.scale > 0 { out.push("."); out.push(digits[point..digits.len()]) }
+    out
+}
+
+/// `12`, `-0.50`, `.5`, `1e-3`; `.None` for what is no number.
+fn Num.parse(text: str) -> Option<Num> {
+    let s = text.trim()
+    if std.text.ascii_lower_str(s) == "nan" { return .Some(Num.nan()) }
+    let at: u64 = 0
+    let neg = false
+    if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { neg = s.byte(0) == '-'; at = 1 }
+    let digits = ""
+    let scale: i64 = 0
+    let has_point = false
+    while at < s.len() {
+        let b = s.byte(at)
+        if b >= '0' && b <= '9' { digits.push_byte(b); if has_point { scale += 1 } }
+        else if b == '.' && !has_point { has_point = true }
+        else { break }
+        at += 1
+    }
+    if digits.is_empty() { return .None }
+    if at < s.len() {
+        if s.byte(at) != 'e' && s.byte(at) != 'E' { return .None }
+        let power = s[at + 1..s.len()].clone()
+        if power.starts_with("+") { power = power[1..power.len()].clone() }
+        let by = std.num.parse_i64(power) ?? return .None
+        if by > 1000 || by < -1000 { return .None }
+        scale -= by
+    }
+    while scale < 0 { digits.push("0"); scale += 1 }
+    let mag: Vec<u32> = []
+    let end = digits.len()
+    while end > 0 {
+        let from = if end > 9 { end - 9 } else { 0 }
+        mag.push((std.num.parse_u64(digits[from..end]) ?? 0).to_u32())
+        end = from
+    }
+    trim_mag(mut mag)
+    .Some(Num { neg: neg && !mag.is_empty(), mag, scale: scale.to_u64() })
+}
+
+/// The nearest whole number, or `.None` if it does not fit.
+fn Num.to_i64(n: Num) -> Option<i64> {
+    if n.is_nan { return .None }
+    try std.num.parse_i64(n.round(0).to_text())
+}
+fn Num.to_f64(n: Num) -> f64 { if n.is_nan { std.f64.NAN } else { std.num.parse_f64(n.to_text()) ?? 0.0 } }
+
+/// `sqrt` with 16 digits that count, by Newton's method on whole numbers.
+fn Num.sqrt(n: Num) -> Num {
+    if n.mag.is_empty() { return n.round(16) }
+    let (weight, _) = shape(n)
+    let scale = std.num.max(std.num.max(16 - (weight * 4) / 2, n.scale.to_i64()), 0).to_u64()
+    // The root of n * 10^(2 * (scale + 1)) has one digit more than the result.
+    let target = widen(n, 2 * (scale + 1))
+    let guess = pow10_mag(mag_text(target).len() / 2 + 1)
+    while true {
+        let (part, _) = div_mag(target, guess)
+        let (next, _) = div_limb(add_mag(guess, part), 2)
+        if !(cmp_mag(next, guess) is .Less) { break }
+        guess = next
+    }
+    Num { neg: false, mag: guess, scale: scale + 1 }.round(scale.to_i64())
+}

@@ -1,0 +1,248 @@
+/// `json` and `jsonb`.
+namespace postgres
+
+@derive(Eq)
+pub enum Js { Null, Bool(bool), Num(Num), Text(str), List(Vec<Js>), Object(Vec<Member>) }
+@derive(Eq)
+pub struct Member { key: str, value: Js }
+
+priv struct JsonReader { text: str, at: u64 }
+
+priv fn skip_space(mut r: JsonReader) { while r.at < r.text.len() && (r.text.byte(r.at) == ' ' || (r.text.byte(r.at) >= 9 && r.text.byte(r.at) <= 13)) { r.at += 1 } }
+priv fn peek(r: JsonReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn read_json(mut r: JsonReader) -> Option<Js> {
+    skip_space(mut r)
+    let b = peek(r)
+    if b == '{' {
+        r.at += 1
+        let members: Vec<Member> = []
+        skip_space(mut r)
+        if peek(r) == '}' { r.at += 1; return .Some(.Object(members)) }
+        while true {
+            skip_space(mut r)
+            let key = read_json_text(mut r)?
+            skip_space(mut r)
+            if peek(r) != ':' { return .None }
+            r.at += 1
+            let value = read_json(mut r)?
+            // The last of two members with the same name wins.
+            let found = members.find_index { m => m.key == key }
+            if found is .Some(i) { members[i].value = value } else { members.push(Member { key, value }) }
+            skip_space(mut r)
+            let next = peek(r)
+            r.at += 1
+            if next == '}' { break }
+            if next != ',' { return .None }
+        }
+        members.sort_by { a, b => a.key.len().cmp(b.key.len()).then(a.key.cmp(b.key)) }
+        return .Some(.Object(members))
+    }
+    if b == '[' {
+        r.at += 1
+        let items: Vec<Js> = []
+        skip_space(mut r)
+        if peek(r) == ']' { r.at += 1; return .Some(.List(items)) }
+        while true {
+            items.push(read_json(mut r)?)
+            skip_space(mut r)
+            let next = peek(r)
+            r.at += 1
+            if next == ']' { return .Some(.List(items)) }
+            if next != ',' { return .None }
+        }
+    }
+    if b == '"' { return .Some(.Text(read_json_text(mut r)?)) }
+    for (word, value) in [("true", Js.Bool(true)), ("false", Js.Bool(false)), ("null", Js.Null)] {
+        if r.text.matches_at(r.at, word) { r.at += word.len(); return .Some(value.clone()) }
+    }
+    let from = r.at
+    while r.at < r.text.len() {
+        let c = r.text.byte(r.at)
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' { r.at += 1 } else { break }
+    }
+    if from == r.at || r.text.byte(from) == '+' || r.text.byte(from) == '.' { return .None }
+    .Some(.Num(Num.parse(r.text[from..r.at])?))
+}
+
+priv fn read_json_text(mut r: JsonReader) -> Option<str> {
+    if peek(r) != '"' { return .None }
+    r.at += 1
+    let out = ""
+    while r.at < r.text.len() {
+        let from = r.at
+        while r.at < r.text.len() && r.text.byte(r.at) != '"' && r.text.byte(r.at) != '\\' && r.text.byte(r.at) >= 32 { r.at += 1 }
+        out.push(r.text[from..r.at])
+        let b = peek(r)
+        r.at += 1
+        if b == '"' { return .Some(out) }
+        if b != '\\' { return .None }
+        let code = peek(r)
+        r.at += 1
+        match code {
+            '"' => out.push("\""), '\\' => out.push("\\"), '/' => out.push("/"), 'b' => out.push_scalar(8), 'f' => out.push_scalar(12),
+            'n' => out.push("\n"), 'r' => out.push("\r"), 't' => out.push("\t"),
+            'u' => {
+                let unit = read_unit(mut r)?
+                if unit >= 0xd800 && unit < 0xdc00 && r.text.matches_at(r.at, "\\u") {
+                    r.at += 2
+                    unit = 0x10000 + ((unit - 0xd800) << 10) + (read_unit(mut r)?.wrapping_sub(0xdc00) & 0x3ff)
+                }
+                if unit == 0 { return .None }
+                out.push_scalar(unit)
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+priv fn read_unit(mut r: JsonReader) -> Option<u32> {
+    if r.at + 4 > r.text.len() { return .None }
+    let unit: Option<u64> = try std.num.parse_u64_radix(r.text[r.at..r.at + 4], 16)
+    r.at += 4
+    .Some(unit?.to_u32())
+}
+
+fn Js.parse(text: str) -> Option<Js> {
+    let r = JsonReader { text: text.clone(), at: 0 }
+    let out = read_json(mut r)?
+    skip_space(mut r)
+    if r.at < r.text.len() { .None } else { .Some(out) }
+}
+
+priv fn write_json_text(mut out: str, text: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b != '"' && b != '\\' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push("\\\""), '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t"),
+            8 => out.push("\\b"), 12 => out.push("\\f"),
+            _ => { out.push("\\u00"); out.push(std.enc.hex_str([b])) }
+        }
+    }
+    out.push(text[from..text.len()])
+    out.push("\"")
+}
+fn json_text(text: str) -> str { let out = ""; write_json_text(mut out, text); out }
+
+/// As `jsonb` prints: a space after each colon and comma.
+fn Js.write(j: Js, mut out: str) {
+    match j {
+        .Null => out.push("null"), .Bool(b) => out.push(if b { "true" } else { "false" }), .Num(n) => out.push(n.to_text()), .Text(s) => write_json_text(mut out, s),
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(", ") }; items[i].write(mut out) }
+            out.push("]")
+        }
+        .Object(members) => {
+            out.push("{")
+            for i in 0..members.len() { if i > 0 { out.push(", ") }; write_json_text(mut out, members[i].key); out.push(": "); members[i].value.write(mut out) }
+            out.push("}")
+        }
+    }
+}
+fn Js.to_text(j: Js) -> str { let out = ""; j.write(mut out); out }
+
+fn Js.kind(j: Js) -> str { match j { .Null => "null", .Bool(_) => "boolean", .Num(_) => "number", .Text(_) => "string", .List(_) => "array", .Object(_) => "object" } }
+
+fn Js.member(j: Js, key: str) -> Option<Js> {
+    let .Object(members) = j else { return .None }
+    for m in members { if m.key == key { return .Some(m.value.clone()) } }
+    .None
+}
+/// A negative number counts from the end.
+fn Js.item(j: Js, at: i64) -> Option<Js> {
+    let .List(items) = j else { return .None }
+    let i = if at < 0 { at + items.len().to_i64() } else { at }
+    if i < 0 || i >= items.len().to_i64() { .None } else { .Some(items[i.to_u64()].clone()) }
+}
+fn Js.step(j: Js, key: str) -> Option<Js> {
+    if j is .List(_) { let at: Option<i64> = try std.num.parse_i64(key); return j.item(at?) }
+    j.member(key)
+}
+
+fn object_of(members: Vec<Member>) -> Js {
+    let out: Vec<Member> = []
+    for m in members { if out.find_index({ o => o.key == m.key }) is .Some(i) { out[i].value = m.value.clone() } else { out.push(m.clone()) } }
+    out.sort_by { a, b => a.key.len().cmp(b.key.len()).then(a.key.cmp(b.key)) }
+    .Object(out)
+}
+
+/// `a || b`.
+fn Js.concat(a: Js, b: Js) -> Js {
+    if a is .Object(x) { if b is .Object(y) { let all = x.clone(); for m in y { all.push(m.clone()) }; return object_of(all) } }
+    let out: Vec<Js> = if a is .List(x) { x.clone() } else { [a.clone()] }
+    if b is .List(y) { for v in y { out.push(v.clone()) } } else { out.push(b.clone()) }
+    .List(out)
+}
+
+/// `a @> b`.
+fn Js.contains(a: Js, b: Js) -> bool {
+    match b {
+        .Object(want) => { for m in want { if !((a.member(m.key) ?? return false).contains(m.value)) { return false } }; a is .Object(_) }
+        .List(want) => {
+            let .List(have) = a else { return false }
+            for w in want { let is_there = false; for h in have { if h.contains(w) { is_there = true; break } }; if !is_there { return false } }
+            true
+        }
+        _ => if a is .List(have) { have.contains(b) } else { a.same(b) },
+    }
+}
+/// Numbers are the same whatever their scale is.
+fn Js.same(a: Js, b: Js) -> bool { Js.compare(a, b) is .Equal }
+
+priv fn Js.rank(j: Js) -> u64 { match j { .Null => 0, .Text(_) => 1, .Num(_) => 2, .Bool(_) => 3, .List(_) => 4, .Object(_) => 5 } }
+fn Js.compare(a: Js, b: Js) -> Ordering {
+    if a is .List(x) { if b is .List(y) {
+        if x.len() != y.len() { return x.len().cmp(y.len()) }
+        for i in 0..x.len() { let o = x[i].compare(y[i]); if !(o is .Equal) { return o } }
+        return .Equal
+    } }
+    if a is .Object(x) { if b is .Object(y) {
+        if x.len() != y.len() { return x.len().cmp(y.len()) }
+        for i in 0..x.len() { let o = x[i].key.cmp(y[i].key).then(x[i].value.compare(y[i].value)); if !(o is .Equal) { return o } }
+        return .Equal
+    } }
+    if a is .Num(x) { if b is .Num(y) { return x.compare(y) } }
+    if a is .Text(x) { if b is .Text(y) { return x.cmp(y) } }
+    if a is .Bool(x) { if b is .Bool(y) { return x.cmp(y) } }
+    a.rank().cmp(b.rank())
+}
+
+/// `jsonb_set` and `#-`: puts `value` at `path`, or takes away what is there.
+fn Js.with(j: Js, path: [str], value: Option<Js>, creates: bool) -> Js {
+    if path.len() == 0 { return j.clone() }
+    let is_last = path.len() == 1
+    match j {
+        .Object(members) => {
+            let out = members.clone()
+            match members.find_index({ m => m.key == path[0] }) {
+                .Some(i) => {
+                    if !is_last { out[i].value = members[i].value.with(path[1..path.len()], value, creates) }
+                    else if value is .Some(v) { out[i].value = v.clone() } else { let _: Option<Member> = try out.remove(i) }
+                }
+                .None => if is_last && creates { if value is .Some(v) { out.push(Member { key: path[0].clone(), value: v.clone() }); return object_of(out) } },
+            }
+            .Object(out)
+        }
+        .List(items) => {
+            let asked: Option<i64> = try std.num.parse_i64(path[0])
+            let .Some(n) = asked else { return j.clone() }
+            let at = if n < 0 { n + items.len().to_i64() } else { n }
+            let out = items.clone()
+            if at >= 0 && at < items.len().to_i64() {
+                let i = at.to_u64()
+                if !is_last { out[i] = items[i].with(path[1..path.len()], value, creates) }
+                else if value is .Some(v) { out[i] = v.clone() } else { let _: Option<Js> = try out.remove(i) }
+            } else if is_last && creates {
+                if value is .Some(v) { if at < 0 { let _: Option<()> = try out.insert(0, v.clone()) } else { out.push(v.clone()) } }
+            }
+            .List(out)
+        }
+        _ => j.clone(),
+    }
+}

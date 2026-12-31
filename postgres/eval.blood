@@ -1,0 +1,228 @@
+/// Expressions: from a plan and a row to a value.
+namespace postgres
+
+fn eval(mut db: Db, mut x: Run, e: Ex) -> Datum fails { Stop } {
+    match e {
+        .Const(d) => d.clone(),
+        .Param(n) => if n < x.params.len() { x.params[n].clone() } else { fail oops("08P01", "there is no value for parameter $$${n + 1}") },
+        .Col { up, at } => {
+            let depth = x.frames.len() - 1 - up
+            if at < x.frames[depth].row.len() { x.frames[depth].row[at].clone() } else { .Null }
+        }
+        .Agg(i) => x.frames[x.frames.len() - 1].aggs[i].clone(),
+        .Win(i) => x.frames[x.frames.len() - 1].wins[i].clone(),
+        .Held(i) => x.held[x.held.len() - 1][i].clone(),
+        .And(items) => {
+            let has_null = false
+            for i in items { match eval(mut db, mut x, i)? { .Bool(b) => if !b { return .Bool(false) }, _ => has_null = true } }
+            if has_null { .Null } else { .Bool(true) }
+        }
+        .Or(items) => {
+            let has_null = false
+            for i in items { match eval(mut db, mut x, i)? { .Bool(b) => if b { return .Bool(true) }, _ => has_null = true } }
+            if has_null { .Null } else { .Bool(false) }
+        }
+        .Not(it) => match eval(mut db, mut x, it)? { .Bool(b) => .Bool(!b), _ => .Null },
+        .IsNull { it, not } => {
+            let d = eval(mut db, mut x, it)?
+            // A row is null if all of its parts are.
+            if d is .Row { values, .. } { let all = true; for v in values { if v.is_null() == not { all = false } }; return .Bool(all) }
+            .Bool(d.is_null() != not)
+        }
+        .IsBool { it, value, not } => { let d = eval(mut db, mut x, it)?; let is_it = match value { .Some(b) => d == .Bool(b), .None => d.is_null() }; .Bool(is_it != not) }
+        .Distinct { left, right, not } => {
+            let (l, r) = (eval(mut db, mut x, left)?, eval(mut db, mut x, right)?)
+            let is_same = if l.is_null() || r.is_null() { l.is_null() && r.is_null() } else { l.same(r) }
+            .Bool(is_same == not)
+        }
+        .Compare { op, left, right } => {
+            let l = eval(mut db, mut x, left)?
+            let r = eval(mut db, mut x, right)?
+            if l.is_null() || r.is_null() { return .Null }
+            .Bool(holds(op, l.compare(r)))
+        }
+        .Math { op, ty, left, right } => {
+            let l = eval(mut db, mut x, left)?
+            let r = eval(mut db, mut x, right)?
+            if l.is_null() || r.is_null() { return .Null }
+            math(op, ty, l, r)?
+        }
+        .Call { name, args, types, ty, is_strict } => {
+            let values: Vec<Datum> = []
+            for a in args { let v = eval(mut db, mut x, a)?; if is_strict && v.is_null() { return .Null }; values.push(v) }
+            if is_volatile(name) {
+                if x.replayed() is .Some(old) { return if old is .Value(d) { d } else { .Null } }
+                let made = call_effect(mut db, mut x, name, values)?
+                x.record(.Value(made.clone()))
+                return made
+            }
+            call_function(db, x, name, values, types, ty)?
+        }
+        .Case { whens, other } => { for w in whens { if eval(mut db, mut x, w.0)? is .Bool(true) { return eval(mut db, mut x, w.1)? } }; eval(mut db, mut x, other)? }
+        .Coalesce(items) => { for i in items { let d = eval(mut db, mut x, i)?; if !d.is_null() { return d } }; .Null }
+        .Most { items, is_least } => {
+            let best: Datum = .Null
+            for i in items { let d = eval(mut db, mut x, i)?; if d.is_null() { continue }; if best.is_null() || (d.compare(best) is .Less) == is_least && !d.same(best) { best = d } }
+            best
+        }
+        .In { it, list, not } => {
+            let d = eval(mut db, mut x, it)?
+            if d.is_null() { return .Null }
+            let has_null = false
+            for i in list { let other = eval(mut db, mut x, i)?; if other.is_null() { has_null = true } else if d.same(other) { return .Bool(!not) } }
+            if has_null { .Null } else { .Bool(not) }
+        }
+        .Cast { it, from, to, mod, is_explicit } => { let d = eval(mut db, mut x, it)?; cast(db, d, from, to, mod, is_explicit)? }
+        .List(items) => { let out: Vec<Datum> = []; for i in items { out.push(eval(mut db, mut x, i)?) }; .List(out) }
+        .Row { items, types, names } => { let out: Vec<Datum> = []; for i in items { out.push(eval(mut db, mut x, i)?) }; .Row { types: types.clone(), names: names.clone(), values: out } }
+        .Field { it, at } => match eval(mut db, mut x, it)? { .Row { values, .. } => values[at].clone(), _ => .Null },
+        .Quant { left, list, all, when } => {
+            let l = eval(mut db, mut x, left)?
+            let .List(items) = eval(mut db, mut x, list)? else { return .Null }
+            let rows: Vec<Vec<Datum>> = []
+            for i in flat(items) { rows.push([i.clone()]) }
+            quantified_by(mut db, mut x, [l], rows, all, when)?
+        }
+        .InQuery { left, query, all, when } => {
+            let values: Vec<Datum> = []
+            for l in left { values.push(eval(mut db, mut x, l)?) }
+            let rows = subrows(mut db, mut x, query)?
+            quantified_by(mut db, mut x, values, rows, all, when)?
+        }
+        .Exists(q) => .Bool(!subrows(mut db, mut x, q)?.is_empty()),
+        .Scalar(q) => {
+            let rows = subrows(mut db, mut x, q)?
+            if rows.len() > 1 { fail oops("21000", "more than one row returned by a subquery used as an expression") }
+            if rows.is_empty() { .Null } else { rows[0][0].clone() }
+        }
+        .ListQuery(q) => .List([r[0].clone() for r in subrows(mut db, mut x, q)?]),
+    }
+}
+
+fn holds(op: Cmp, o: Ordering) -> bool { match op { .Eq => o is .Equal, .Ne => !(o is .Equal), .Lt => o is .Less, .Le => !(o is .Greater), .Gt => o is .Greater, .Ge => !(o is .Less) } }
+
+fn flat(items: Vec<Datum>) -> Vec<Datum> { let out: Vec<Datum> = []; for i in items { if i is .List(more) { for m in flat(more) { out.push(m.clone()) } } else { out.push(i.clone()) } }; out }
+
+/// `ANY` and `ALL`, with NULL for what nobody can know.
+priv fn quantified_by(mut db: Db, mut x: Run, left: Vec<Datum>, rows: Vec<Vec<Datum>>, all: bool, when: Ex) -> Datum fails { Stop } {
+    let has_null = false
+    for r in rows {
+        let both = left.clone()
+        for v in r { both.push(v.clone()) }
+        x.held.push(both)
+        let result = eval(mut db, mut x, when)?
+        let _: Option<Vec<Datum>> = try x.held.pop()
+        match result { .Bool(b) => if b != all { return .Bool(b) }, _ => has_null = true }
+    }
+    if has_null { .Null } else { .Bool(all) }
+}
+
+/// The rows of a query inside of an expression, which run once if they are always the same.
+fn subrows(mut db: Db, mut x: Run, q: Query) -> Vec<Vec<Datum>> fails { Stop } {
+    if q.is_free { if x.cache.get_cloned(q.id) is .Some(rows) { return rows } }
+    let rows = query_rows(mut db, mut x, q)?
+    if q.is_free { x.cache.insert(q.id, rows.clone()) }
+    rows
+}
+
+priv fn far(ty: u32) -> Stop { oops("22003", "${builtin_name(ty)} out of range") }
+fn math(op: u8, ty: u32, l: Datum, r: Datum) -> Datum fails { Stop } {
+    match (l, r) {
+        (.Int(a), .Int(b)) => {
+            if (op == '/' || op == '%') && b == 0 { fail oops("22012", "division by zero") }
+            let made: Option<i64> = match op { '+' => try std.i64.checked_add(a, b), '-' => try std.i64.checked_sub(a, b), '*' => try std.i64.checked_mul(a, b), '/' => { let q: Option<i64> = try std.i64.checked_div(a, b); q }, _ => if b == -1 { .Some(0) } else { .Some(a % b) } }
+            let n = made ?? fail far(ty)
+            if !fits(n, ty) { fail far(ty) }
+            .Int(n)
+        }
+        (.Num(a), .Num(b)) => {
+            if (op == '/' || op == '%') && b.is_zero() { fail oops("22012", "division by zero") }
+            .Num(match op { '+' => a.add(b), '-' => a.sub(b), '*' => a.mul(b), '/' => a.div(b), _ => a.rem(b) })
+        }
+        (.Float(a), .Float(b)) => {
+            if op == '/' && b == 0.0 { fail oops("22012", "division by zero") }
+            let n = match op { '+' => a + b, '-' => a - b, '*' => a * b, _ => a / b }
+            if std.f64.is_infinite(n) && !std.f64.is_infinite(a) && !std.f64.is_infinite(b) { fail oops("22003", "value out of range: overflow") }
+            .Float(if ty == FLOAT4 { n.to_f32().to_f64() } else { n })
+        }
+        _ => fail oops("XX000", "these values have no such operator"),
+    }
+}
+
+/// A value as another type. `mod` is a length or a precision, or -1.
+fn cast(db: Db, d: Datum, from: u32, to: u32, mod: i64, is_explicit: bool) -> Datum fails { Stop } {
+    if d.is_null() { return .Null }
+    if d is .List(items) { if item_type(to) != 0 { let out: Vec<Datum> = []; for i in items { out.push(if i is .List(_) { cast(db, i, from, to, mod, is_explicit)? } else { cast(db, i, item_type(from), item_type(to), mod, is_explicit)? }) }; return .List(out) } }
+    let made: Datum = if from == to { d.clone() } else if is_text(to) && to != CHAR1 {
+        .Text(match d { .Bool(b) => if b { "true" } else { "false" }, .Text(s) => if from == BPCHAR { s.trim_end() } else { s.clone() }, _ => show_value(db, d, from) })
+    } else if is_text(from) && from != CHAR1 { read_value(db, d.to_text(TEXT), to)? } else {
+        match to {
+            INT2 | INT4 | INT8 | OID | REGCLASS | REGTYPE => {
+                let n: Option<i64> = match d {
+                    .Int(n) => .Some(n), .Num(n) => n.to_i64(), .Bool(b) => .Some(if b { 1 } else { 0 }),
+                    .Float(f) => if f >= -9.2233720368547758e18 && f < 9.2233720368547758e18 { .Some(std.f64.round_ties_even(f).to_i64()) } else { .None },
+                    .Json(j) => { let .Num(n) = j else { fail oops("22023", "cannot cast jsonb ${j.kind()} to type ${builtin_name(to)}") }; n.to_i64() }
+                    _ => .None,
+                }
+                let whole = n ?? fail far(to)
+                if !fits(whole, to) { fail far(to) }
+                .Int(whole)
+            }
+            FLOAT4 | FLOAT8 => {
+                let f = match d { .Int(n) => n.to_f64(), .Num(n) => n.to_f64(), .Float(f) => f, .Json(j) => { let .Num(n) = j else { fail oops("22023", "cannot cast jsonb ${j.kind()} to type ${builtin_name(to)}") }; n.to_f64() }, _ => 0.0 }
+                .Float(if to == FLOAT4 { f.to_f32().to_f64() } else { f })
+            }
+            NUMERIC => .Num(match d {
+                .Int(n) => Num.from_i64(n), .Num(n) => n.clone(), .Float(f) => float_num(f, from == FLOAT4),
+                .Json(j) => { let .Num(n) = j else { fail oops("22023", "cannot cast jsonb ${j.kind()} to type numeric") }; n.clone() }, _ => Num.nan(),
+            }),
+            BOOL => match d { .Int(n) => .Bool(n != 0), .Json(.Bool(b)) => .Bool(b), .Json(j) => fail oops("22023", "cannot cast jsonb ${j.kind()} to type boolean"), _ => .Null },
+            TIMESTAMP | TIMESTAMPTZ => { let .Int(n) = d else { return .Null }; if from == DATE && n != FOREVER && n != NEVER { .Int(n * DAY_US) } else { .Int(n) } }
+            DATE => { let .Int(n) = d else { return .Null }; if n == FOREVER || n == NEVER { .Int(n) } else { .Int(std.i64.div_floor(n, DAY_US)) } }
+            TIME => match d { .Int(n) => .Int(std.i64.rem_floor(n, DAY_US)), .Span(s) => .Int(std.i64.rem_floor(s.us, DAY_US)), _ => .Null },
+            INTERVAL => { let .Int(n) = d else { return .Null }; .Span(Span { months: 0, days: 0, us: n }) }
+            JSONB => .Json(Js.parse(d.to_text(TEXT)) ?? .Null), JSON => .Text(d.to_text(JSONB)),
+            _ => read_value(db, show_value(db, d, from), to)?,
+        }
+    }
+    if mod < 0 { return made }
+    match to {
+        VARCHAR | BPCHAR => {
+            let s = match made { .Text(s) => s.clone(), _ => return made }
+            let most = (mod - 4).to_u64()
+            let size = count_chars(s)
+            if size > most {
+                let cut = first_chars(s, most)
+                if !is_explicit && s[cut.len()..s.len()].trim_end() != "" { fail oops("22001", "value too long for type ${builtin_name(to)}(${most})") }
+                return .Text(cut)
+            }
+            if to == BPCHAR { let padded = s.clone(); for _ in size..most { padded.push(" ") }; return .Text(padded) }
+            .Text(s.clone())
+        }
+        NUMERIC => {
+            let .Num(n) = made else { return made }
+            let (precision, scale) = ((mod - 4) >> 16, (mod - 4) & 0xffff)
+            let cut = n.round(scale)
+            if cut.whole_digits().to_i64() > precision - scale {
+                fail .Error(Oops { code: "22003", message: "numeric field overflow", detail: "A field with precision ${precision}, scale ${scale} must round to an absolute value less than ${if precision == scale { "1" } else { "10^${precision - scale}" }}." })
+            }
+            .Num(cut)
+        }
+        TIMESTAMP | TIMESTAMPTZ | TIME => { let .Int(n) = made else { return made }; let by: i64 = 1; for _ in mod..6 { by *= 10 }; .Int(std.i64.div_floor(n + by / 2, by) * by) }
+        _ => made,
+    }
+}
+/// A float has 15 digits that count, or 6.
+fn float_num(f: f64, is_small: bool) -> Num {
+    let n = Num.parse(float_text(f, is_small)) ?? Num.nan()
+    let most: i64 = if is_small { 6 } else { 15 }
+    let digits = n.to_text().replace("-", "").replace(".", "")
+    while digits.starts_with("0") { digits = digits[1..digits.len()].clone() }
+    if digits.len().to_i64() <= most { return n }
+    let cut = n.round(n.scale.to_i64() - (digits.len().to_i64() - most))
+    Num.parse(float_text(cut.to_f64(), is_small)) ?? cut
+}
+fn count_chars(s: str) -> u64 { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }; n }
+fn first_chars(s: str, most: u64) -> str { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { if n == most { return s[0..i].clone() }; n += 1 } }; s.clone() }
+/// Characters from the `from`th on, counted from 0.
+fn skip_chars(s: str, from: u64) -> str { s[first_chars(s, from).len()..s.len()].clone() }

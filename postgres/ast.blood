@@ -1,0 +1,143 @@
+/// SQL as a tree, before names and types are known.
+namespace postgres
+
+@derive(Eq)
+pub struct TypeName { name: str, mods: Vec<i64>, is_list: bool, at: u64 = 0 }
+
+@derive(Eq)
+pub enum Ast {
+    Null, Text(str), Number(str), Bool(bool), Param { n: u64, at: u64 },
+    /// `a`, `t.a` or `s.t.a`.
+    Name { parts: Vec<str>, at: u64 },
+    /// `*` or `t.*`.
+    Star { of: Vec<str>, at: u64 },
+    /// `left` is `Null` for an operator with one side, see `is_prefix`.
+    Op { op: str, left: Ast, right: Ast, is_prefix: bool, at: u64 },
+    And(Vec<Ast>), Or(Vec<Ast>), Not(Ast),
+    IsNull { it: Ast, not: bool },
+    /// `IS TRUE`, `IS FALSE` and `IS UNKNOWN`, for which `value` is `.None`.
+    IsBool { it: Ast, value: Option<bool>, not: bool },
+    Distinct { left: Ast, right: Ast, not: bool, at: u64 },
+    In { it: Ast, list: Vec<Ast>, not: bool, at: u64 },
+    InQuery { it: Ast, query: Select, not: bool, at: u64 },
+    Between { it: Ast, low: Ast, high: Ast, not: bool, at: u64 },
+    Like { it: Ast, pattern: Ast, escape: Ast, ignores_case: bool, not: bool, at: u64 },
+    Cast { it: Ast, to: TypeName, at: u64 },
+    Call(Call),
+    Case { it: Option<Ast>, whens: Vec<(Ast, Ast)>, other: Option<Ast>, at: u64 },
+    Exists(Select), Scalar { query: Select, at: u64 }, ListQuery { query: Select, at: u64 },
+    List { items: Vec<Ast>, at: u64 },
+    /// `= ANY (...)` and `= ALL (...)`.
+    Quant { op: str, left: Ast, right: Ast, all: bool, at: u64 },
+    QuantQuery { op: str, left: Ast, query: Select, all: bool, at: u64 },
+    Row(Vec<Ast>),
+    Index { it: Ast, at: Ast }, Slice { it: Ast, from: Option<Ast>, to: Option<Ast> },
+    Field { it: Ast, name: str, at: u64 },
+    Default,
+}
+@derive(Eq)
+pub struct Call {
+    name: str, args: Vec<Ast>, at: u64, is_star: bool = false, is_distinct: bool = false,
+    order: Vec<SortBy> = [], filter: Vec<Ast> = [], over: Option<Window> = .None,
+}
+@derive(Eq)
+pub struct SortBy { it: Ast, is_down: bool, nulls_first: Option<bool> }
+@derive(Eq)
+pub struct Window { base: str, partition: Vec<Ast>, order: Vec<SortBy>, frame: Extent }
+@derive(Eq, Copy)
+pub enum Extent { Usual, Whole, Rows }
+
+@derive(Eq)
+pub struct Select {
+    with: Vec<Cte>, is_recursive: bool, body: Body, order: Vec<SortBy>, limit: Option<Ast>, offset: Option<Ast>, locks: Vec<LockBy>,
+}
+@derive(Eq)
+pub struct Cte { name: str, columns: Vec<str>, it: Statement }
+@derive(Eq)
+pub enum Body {
+    Core(Core), Values(Vec<Vec<Ast>>),
+    Set { op: SetOp, all: bool, left: Vec<Select>, right: Vec<Select> },
+}
+@derive(Eq, Copy)
+pub enum SetOp { Union, Intersect, Except }
+@derive(Eq)
+pub struct Core {
+    distinct: bool, distinct_on: Vec<Ast>, items: Vec<Item>, from: Vec<From>, where: Option<Ast>, group: Vec<Ast>, having: Option<Ast>, windows: Vec<(str, Window)>,
+}
+@derive(Eq)
+pub struct Item { it: Ast, name: str }
+@derive(Eq)
+pub struct Named { schema: str, name: str, at: u64 }
+@derive(Eq)
+pub enum From {
+    Table { name: Named, alias: str, columns: Vec<str> },
+    Query { query: Select, alias: str, columns: Vec<str>, is_lateral: bool },
+    Call { calls: Vec<Ast>, alias: str, columns: Vec<str>, has_count: bool, types: Vec<TypeName> },
+    Join { kind: JoinKind, left: From, right: From, on: Option<Ast>, using: Vec<str>, is_natural: bool },
+}
+@derive(Eq, Copy)
+pub enum JoinKind { Inner, Left, Right, Full }
+
+/// How strongly a row is locked, the weakest first.
+@derive(Eq, Copy, Ord)
+pub enum Strength { KeyShare, Share, NoKeyUpdate, Update }
+@derive(Eq, Copy)
+pub enum OnLock { Wait, Fail, Skip }
+@derive(Eq)
+pub struct LockBy { strength: Strength, of: Vec<str>, on_lock: OnLock }
+
+@derive(Eq)
+pub enum Constraint {
+    Unique { columns: Vec<str>, is_primary: bool, nulls_are_equal: bool }, Check { it: Ast, text: str },
+    Foreign { columns: Vec<str>, table: Named, others: Vec<str>, on_delete: OnRef, on_update: OnRef, is_deferred: bool },
+}
+@derive(Eq, Copy)
+pub enum OnRef { Nothing, Restrict, Cascade, SetNull, SetDefault }
+@derive(Eq)
+pub struct ColumnDef {
+    name: str, ty: TypeName, at: u64, is_required: bool = false, default: Option<Ast> = .None, default_text: str = "",
+    /// `GENERATED ALWAYS AS (...) STORED`.
+    generated: Option<Ast> = .None,
+    /// `GENERATED ... AS IDENTITY`: whether it is `ALWAYS`.
+    identity: Option<bool> = .None,
+}
+@derive(Eq)
+pub struct NamedConstraint { name: str, it: Constraint }
+
+@derive(Eq)
+pub struct Insert { table: Named, alias: str, columns: Vec<str>, source: Option<Select>, conflict: Option<Conflict>, returning: Vec<Item>, with: Vec<Cte>, is_overriding: bool }
+@derive(Eq)
+pub struct Conflict { columns: Vec<Ast>, constraint: str, where: Option<Ast>, set: Option<Vec<SetBy>>, set_where: Option<Ast> }
+/// `(a, b) = (1, 2)` sets more than one column.
+@derive(Eq)
+pub struct SetBy { columns: Vec<str>, it: Ast }
+@derive(Eq)
+pub struct Update { table: Named, alias: str, set: Vec<SetBy>, from: Vec<From>, where: Option<Ast>, returning: Vec<Item>, with: Vec<Cte> }
+@derive(Eq)
+pub struct Delete { table: Named, alias: str, using: Vec<From>, where: Option<Ast>, returning: Vec<Item>, with: Vec<Cte> }
+
+@derive(Eq)
+pub enum Alter {
+    AddColumn { column: ColumnDef, constraints: Vec<NamedConstraint>, if_missing: bool }, DropColumn { name: str, if_exists: bool }, AddConstraint(NamedConstraint), DropConstraint { name: str, if_exists: bool },
+    SetDefault { column: str, it: Option<Ast>, text: str }, SetRequired { column: str, is_required: bool }, SetType { column: str, ty: TypeName, using: Option<Ast> },
+    RenameColumn { from: str, to: str }, Rename(str), RenameConstraint { from: str, to: str }, Nothing,
+}
+
+@derive(Eq)
+pub enum Statement {
+    Select(Select), Insert(Insert), Update(Update), Delete(Delete),
+    CreateTable { name: Named, columns: Vec<ColumnDef>, constraints: Vec<NamedConstraint>, if_missing: bool, from: Option<Select> },
+    CreateIndex { name: str, table: Named, keys: Vec<Ast>, where: Option<Ast>, is_unique: bool, if_missing: bool, nulls_are_equal: bool },
+    CreateSequence { name: Named, start: i64, step: i64, if_missing: bool }, CreateSchema { name: str, if_missing: bool }, CreateEnum { name: Named, labels: Vec<str> },
+    CreateView { name: Named, columns: Vec<str>, query: Select, replaces: bool },
+    AddLabel { name: Named, label: str, if_missing: bool },
+    Drop { kind: str, names: Vec<Named>, if_exists: bool, cascades: bool }, AlterTable { name: Named, if_exists: bool, changes: Vec<Alter> },
+    Truncate { tables: Vec<Named>, restarts: bool, cascades: bool },
+    Begin(Vec<(str, str)>), Commit, Rollback, Savepoint(str), Release(str), RollbackTo(str),
+    SetTransaction(Vec<(str, str)>), Set { name: str, value: str, is_local: bool }, Show(str), Reset(str),
+    Lock { tables: Vec<Named>, mode: str, no_wait: bool },
+    Prepare { name: str, types: Vec<TypeName>, it: Vec<Statement> }, Execute { name: str, args: Vec<Ast> }, Deallocate(str),
+    Listen(str), Unlisten(str), Notify { channel: str, payload: str },
+    /// What has no effect here, and the words that its answer has.
+    Nothing(str),
+}

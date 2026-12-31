@@ -1,0 +1,132 @@
+/// What a database holds: tables and their rows, sequences and types.
+namespace postgres
+
+pub struct Column {
+    name: str, ty: u32, mod: i64 = -1, is_required: bool = false, default: Option<Ex> = .None, default_text: str = "",
+    /// `default` is computed from the row itself, on each change.
+    is_generated: bool = false,
+    /// `GENERATED ... AS IDENTITY`, and whether it is `ALWAYS`.
+    identity: Option<bool> = .None,
+    /// What the rows have that are older than the column.
+    missing: Datum = .Null,
+    is_dropped: bool = false,
+}
+pub const NO_COLUMN: u64 = 1_000_000
+/// `columns` has `NO_COLUMN` for a key that is an expression.
+pub struct Index { oid: u32, name: str, keys: Vec<Ex>, columns: Vec<u64>, where: Option<Ex>, is_unique: bool, is_primary: bool, nulls_are_equal: bool, is_constraint: bool }
+pub struct Check { name: str, it: Ex, text: str }
+pub struct Foreign { name: str, columns: Vec<u64>, table: u32, others: Vec<u64>, on_delete: OnRef, on_update: OnRef, is_deferred: bool }
+
+/// A row as one transaction left it. All versions of one row have the same number in `row`.
+pub struct Version {
+    row: u64, values: Vec<Datum>,
+    /// The transaction and the command that made it, and those that ended it, or 0.
+    xmin: u64, cmin: u64, xmax: u64 = 0, cmax: u64 = 0,
+    next: Option<u64> = .None,
+    /// Its transaction did not commit.
+    is_dead: bool = false,
+}
+pub struct RowLock { xid: u64, strength: Strength }
+
+pub struct Table {
+    oid: u32, schema: str, name: str, columns: Vec<Column>, indexes: Vec<Index> = [], checks: Vec<Check> = [], foreigns: Vec<Foreign> = [],
+    /// In the order in which they were written, as in a file of PostgreSQL.
+    versions: Vec<Version> = [], locks: Map<u64, Vec<RowLock>> = Map.new(), last_row: u64 = 0,
+    view: Option<Select> = .None, view_columns: Vec<str> = [],
+    /// The transaction that made it, for as long as nobody else can see it.
+    made_by: u64 = 0, is_dropped: bool = false,
+    /// The transaction that drops it, for as long as others can still see it.
+    dropped_by: u64 = 0,
+}
+pub struct Sequence { oid: u32, schema: str, name: str, value: i64, step: i64, start: i64, is_called: bool, owner: u32 = 0, is_dropped: bool = false, made_by: u64 = 0 }
+pub struct Enum { oid: u32, schema: str, name: str, labels: Vec<str>, is_dropped: bool = false }
+
+/// The place of the table in `db.tables`. Without a schema it can be in `public`.
+fn find_table(db: Db, xid: u64, schema: str, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() {
+        let t = db.tables[i]
+        if t.name == name && !t.is_dropped && (t.schema == schema || (schema == "" && t.schema == "public")) && (t.made_by == 0 || t.made_by == xid) && (t.dropped_by == 0 || t.dropped_by != xid) { return .Some(i) }
+    }
+    .None
+}
+fn find_sequence(db: Db, schema: str, name: str) -> Option<u64> {
+    for i in 0..db.sequences.len() { let s = db.sequences[i]; if s.name == name && !s.is_dropped && (s.schema == schema || (schema == "" && s.schema == "public")) { return .Some(i) } }
+    .None
+}
+fn table_at(db: Db, oid: u32) -> Option<u64> { for i in 0..db.tables.len() { if db.tables[i].oid == oid { return .Some(i) } }; .None }
+fn find_enum(db: Db, name: str) -> Option<u64> { for i in 0..db.enums.len() { if db.enums[i].name == name && !db.enums[i].is_dropped { return .Some(i) } }; .None }
+fn enum_at(db: Db, oid: u32) -> Option<u64> { for i in 0..db.enums.len() { if db.enums[i].oid == oid { return .Some(i) } }; .None }
+
+fn show_name(n: Named) -> str { if n.schema == "" { n.name.clone() } else { "${n.schema}.${n.name}" } }
+fn no_table(n: Named) -> Stop { .Error(Oops { code: "42P01", message: "relation \"${show_name(n)}\" does not exist", at: n.at + 1 }) }
+
+/// The name of a type as PostgreSQL prints it, such as `character varying`.
+fn type_text(db: Db, ty: u32) -> str {
+    if ty < FIRST_OWN { return builtin_name(ty) }
+    let base = if ty % 2 == 1 { ty - 1 } else { ty }
+    match enum_at(db, base) { .Some(i) => "${db.enums[i].name}${if ty % 2 == 1 { "[]" } else { "" }}", .None => "???" }
+}
+fn full_type_text(db: Db, ty: u32, mod: i64) -> str {
+    if mod < 0 { return type_text(db, ty) }
+    match ty {
+        VARCHAR | BPCHAR => "${builtin_name(ty)}(${mod - 4})", NUMERIC => "numeric(${(mod - 4) >> 16},${(mod - 4) & 0xffff})",
+        TIMESTAMP => "timestamp(${mod}) without time zone", TIMESTAMPTZ => "timestamp(${mod}) with time zone", _ => type_text(db, ty),
+    }
+}
+
+/// The type and its length or precision, or -1.
+fn resolve_type(db: Db, t: TypeName, at: u64) -> (u32, i64) fails { Stop } {
+    let base = builtin_type(t.name) ?? match find_enum(db, t.name) { .Some(i) => db.enums[i].oid, .None => fail .Error(Oops { code: "42704", message: "type \"${t.name}${if t.is_list { "[]" } else { "" }}\" does not exist", at: if t.at != 0 { t.at + 1 } else { 0 } }) }
+    let mod: i64 = -1
+    if t.mods.len() > 0 {
+        if base == VARCHAR || base == BPCHAR { mod = t.mods[0] + 4 }
+        else if base == NUMERIC { mod = ((t.mods[0] << 16) | (if t.mods.len() > 1 { t.mods[1] } else { 0 })) + 4 }
+        else if base == TIMESTAMP || base == TIMESTAMPTZ || base == TIME { mod = t.mods[0] }
+    }
+    (if t.is_list { list_type(base) } else { base }, mod)
+}
+
+/// Reads a text as a value of any type, also of the program's own.
+fn read_value(db: Db, s: str, ty: u32) -> Datum fails { Stop } {
+    if ty == REGCLASS { return regclass(db, s)? }
+    if ty == REGTYPE { let (oid, _) = resolve_type(db, TypeName { name: std.text.lower(s), mods: [], is_list: false }, 0)?; return .Int(oid.to_i64()) }
+    if ty < FIRST_OWN { return parse_datum(s, ty, db.now_us)? }
+    if ty % 2 == 1 { return read_labels(db, split_list(s)?, ty - 1)? }
+    let i = enum_at(db, ty) ?? fail oops("42704", "type does not exist")
+    for n in 0..db.enums[i].labels.len() { if db.enums[i].labels[n] == s { return .Label { rank: n.to_i64(), name: s.clone() } } }
+    fail oops("22P02", "invalid input value for enum ${db.enums[i].name}: \"${s}\"")
+}
+priv fn read_labels(db: Db, part: Part, ty: u32) -> Datum fails { Stop } {
+    match part { .Null => .Null, .Word(s) => read_value(db, s, ty)?, .Parts(parts) => { let out: Vec<Datum> = []; for p in parts { out.push(read_labels(db, p, ty)?) }; .List(out) } }
+}
+fn split_name(s: str) -> Named {
+    let parts: Vec<str> = []
+    let part = ""
+    let is_quoted = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { is_quoted = !is_quoted } else if b == '.' && !is_quoted { parts.push(std.mem.replace(mut part, "")) } else if b < 128 { part.push_byte(if is_quoted { b } else { std.text.ascii_lower(b) }) }
+    }
+    if parts.is_empty() { Named { schema: "", name: part, at: 0 } } else { Named { schema: parts[0].clone(), name: part, at: 0 } }
+}
+fn regclass(db: Db, s: str) -> Datum fails { Stop } {
+    let digits: Option<i64> = try std.num.parse_i64(s)
+    if digits is .Some(n) { return .Int(n) }
+    let n = split_name(s)
+    if n.schema == "pg_catalog" || (n.schema == "" && n.name.starts_with("pg_")) { return .Int(1) }
+    if find_table(db, 0, n.schema, n.name) is .Some(i) { return .Int(db.tables[i].oid.to_i64()) }
+    if find_sequence(db, n.schema, n.name) is .Some(i) { return .Int(db.sequences[i].oid.to_i64()) }
+    for t in db.tables { if !t.is_dropped { for i in t.indexes { if i.name == n.name { return .Int(i.oid.to_i64()) } }; if t.name == n.name && (t.schema == n.schema || (n.schema == "" && t.schema == "public")) { return .Int(t.oid.to_i64()) } } }
+    fail oops("42P01", "relation \"${s}\" does not exist")
+}
+/// As a client sees a value of any type.
+fn show_value(db: Db, d: Datum, ty: u32) -> str {
+    if ty == REGCLASS {
+        let .Int(n) = d else { return "" }
+        for t in db.tables { if t.oid.to_i64() == n { return if t.schema == "public" { t.name.clone() } else { "${t.schema}.${t.name}" } }; for i in t.indexes { if i.oid.to_i64() == n { return i.name.clone() } } }
+        for s in db.sequences { if s.oid.to_i64() == n { return s.name.clone() } }
+        return "${n}"
+    }
+    if ty == REGTYPE { if d is .Int(n) { return type_text(db, n.to_u32()) } }
+    d.to_text(ty)
+}

@@ -1,0 +1,337 @@
+/// Dates and times: whole days and microseconds since 1970, always in UTC.
+namespace postgres
+
+pub const DAY_US: i64 = 86_400_000_000
+/// 2000-01-01, from which the binary forms count.
+pub const EPOCH_DAYS: i64 = 10_957
+pub const FOREVER: i64 = 9_223_372_036_854_775_807
+pub const NEVER: i64 = -9_223_372_036_854_775_808
+
+pub struct Civil { year: i64, month: i64, day: i64 }
+
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+fn civil_of(days: i64) -> Civil {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Civil { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1 }
+}
+fn month_days(year: i64, month: i64) -> i64 {
+    match month { 2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+fn pad(n: i64, size: u64) -> str { let out = "${n}"; while out.len() < size { out = "0${out}" }; out }
+
+fn date_text(days: i64) -> str {
+    if days == FOREVER { return "infinity" }
+    if days == NEVER { return "-infinity" }
+    let c = civil_of(days)
+    if c.year <= 0 { "${pad(1 - c.year, 4)}-${pad(c.month, 2)}-${pad(c.day, 2)} BC" } else { "${pad(c.year, 4)}-${pad(c.month, 2)}-${pad(c.day, 2)}" }
+}
+fn clock_text(us: i64) -> str {
+    let s = us / 1_000_000
+    let out = "${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}"
+    out.push(fraction(us % 1_000_000))
+    out
+}
+priv fn fraction(us: i64) -> str {
+    if us == 0 { return "" }
+    let digits = pad(us, 6)
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    ".${digits}"
+}
+fn stamp_text(us: i64, has_zone: bool, mark: str) -> str {
+    if us == FOREVER { return "infinity" }
+    if us == NEVER { return "-infinity" }
+    "${date_text(std.i64.div_floor(us, DAY_US))}${mark}${clock_text(std.i64.rem_floor(us, DAY_US))}${if has_zone { if mark == "T" { "+00:00" } else { "+00" } } else { "" }}"
+}
+
+priv struct Cursor { text: str, at: u64 }
+priv fn has(c: Cursor, b: u8) -> bool { c.at < c.text.len() && c.text.byte(c.at) == b }
+priv fn eat(mut c: Cursor, b: u8) -> bool { if has(c, b) { c.at += 1; true } else { false } }
+priv fn is_digit_at(c: Cursor) -> bool { c.at < c.text.len() && std.text.is_ascii_digit(c.text.byte(c.at)) }
+priv fn number(mut c: Cursor) -> Option<i64> {
+    let from = c.at
+    while is_digit_at(c) { c.at += 1 }
+    if from == c.at { return .None }
+    try std.num.parse_i64(c.text[from..c.at])
+}
+
+pub enum TimeError { Syntax, Range }
+/// What a text says: a day, if it has one, a time of the day, and an offset from UTC.
+pub struct Stamp { days: i64, us: i64, offset_us: Option<i64>, is_whole: bool }
+
+/// `2026-01-31`, `2026-01-31 12:30`, `2026-01-31T12:30:00.5Z`, `2026-01-31 12:30:00+02`, `now`, `today`, `infinity`.
+fn read_stamp(text: str, now_us: i64) -> Stamp fails { TimeError } {
+    let word = std.text.lower(text.trim())
+    let today = std.i64.div_floor(now_us, DAY_US)
+    match word {
+        "now" => return Stamp { days: today, us: std.i64.rem_floor(now_us, DAY_US), offset_us: .Some(0), is_whole: false },
+        "today" => return Stamp { days: today, us: 0, offset_us: .None, is_whole: false },
+        "tomorrow" => return Stamp { days: today + 1, us: 0, offset_us: .None, is_whole: false },
+        "yesterday" => return Stamp { days: today - 1, us: 0, offset_us: .None, is_whole: false },
+        "epoch" => return Stamp { days: 0, us: 0, offset_us: .Some(0), is_whole: false },
+        "infinity" => return Stamp { days: FOREVER, us: FOREVER, offset_us: .None, is_whole: true },
+        "-infinity" => return Stamp { days: NEVER, us: NEVER, offset_us: .None, is_whole: true },
+        _ => {}
+    }
+    let c = Cursor { text: word, at: 0 }
+    let year = number(mut c) ?? fail .Syntax
+    if !eat(mut c, '-') && !eat(mut c, '/') { fail .Syntax }
+    let month = number(mut c) ?? fail .Syntax
+    if !eat(mut c, '-') && !eat(mut c, '/') { fail .Syntax }
+    let day = number(mut c) ?? fail .Syntax
+    if month < 1 || month > 12 || day < 1 || day > month_days(year, month) { fail .Range }
+    let us: i64 = 0
+    let offset: Option<i64> = .None
+    while eat(mut c, ' ') {}
+    let _ = eat(mut c, 't')
+    if is_digit_at(c) { us = read_clock(mut c)? }
+    while eat(mut c, ' ') {}
+    if c.at < c.text.len() { offset = .Some(read_offset(mut c)?) }
+    if c.at < c.text.len() { fail .Syntax }
+    Stamp { days: days_of(year, month, day), us, offset_us: offset, is_whole: false }
+}
+priv fn read_clock(mut c: Cursor) -> i64 fails { TimeError } {
+    let hour = number(mut c) ?? fail .Syntax
+    if !eat(mut c, ':') { fail .Syntax }
+    let minute = number(mut c) ?? fail .Syntax
+    let second: i64 = 0
+    let us: i64 = 0
+    if eat(mut c, ':') {
+        second = number(mut c) ?? fail .Syntax
+        if eat(mut c, '.') {
+            let from = c.at
+            let _ = number(mut c)
+            let digits = c.text[from..c.at].clone()
+            while digits.len() < 7 { digits.push("0") }
+            let seven = std.num.parse_i64(digits[0..7]) ?? 0
+            us = (seven + 5) / 10
+        }
+    }
+    if hour > 24 || minute > 59 || second > 60 || (hour == 24 && minute + second + us > 0) { fail .Range }
+    ((hour * 60 + minute) * 60 + second) * 1_000_000 + us
+}
+priv fn read_offset(mut c: Cursor) -> i64 fails { TimeError } {
+    if eat(mut c, 'z') { return 0 }
+    for name in ["utc", "gmt"] { if c.text.matches_at(c.at, name) { c.at += 3; return 0 } }
+    let sign: i64 = if eat(mut c, '-') { -1 } else if eat(mut c, '+') { 1 } else { fail .Syntax }
+    let from = c.at
+    let hour = number(mut c) ?? fail .Syntax
+    let minute: i64 = 0
+    if c.at - from == 4 { minute = hour % 100; hour = hour / 100 } else if eat(mut c, ':') { minute = number(mut c) ?? fail .Syntax }
+    sign * (hour * 60 + minute) * 60_000_000
+}
+
+fn parse_date(text: str, now_us: i64) -> i64 fails { TimeError } { read_stamp(text, now_us)?.days }
+fn parse_stamp(text: str, now_us: i64, has_zone: bool) -> i64 fails { TimeError } {
+    let s = read_stamp(text, now_us)?
+    if s.is_whole { return s.us }
+    s.days * DAY_US + s.us - (if has_zone { s.offset_us ?? 0 } else { 0 })
+}
+fn parse_time(text: str) -> i64 fails { TimeError } {
+    let c = Cursor { text: std.text.lower(text.trim()), at: 0 }
+    let us = read_clock(mut c)?
+    if c.at < c.text.len() { let _ = read_offset(mut c)? }
+    if c.at < c.text.len() { fail .Syntax }
+    us
+}
+
+@derive(Eq, Copy)
+pub struct Span { months: i64, days: i64, us: i64 }
+
+/// To compare: a month has 30 days here, and a day 24 hours.
+fn Span.length(s: Span) -> i64 { (s.months * 30 + s.days) * DAY_US + s.us }
+fn Span.add(a: Span, b: Span) -> Span { Span { months: a.months + b.months, days: a.days + b.days, us: a.us + b.us } }
+fn Span.neg(a: Span) -> Span { Span { months: -a.months, days: -a.days, us: -a.us } }
+/// Parts of a month become days, and parts of a day become time.
+fn Span.times(a: Span, by: f64) -> Span {
+    let months = a.months.to_f64() * by
+    let days = a.days.to_f64() * by + months.fract() * 30.0
+    let us = a.us.to_f64() * by + days.fract() * DAY_US.to_f64()
+    Span { months: months.trunc().to_i64(), days: days.trunc().to_i64(), us: us.round().to_i64() }
+}
+
+fn Span.to_text(s: Span) -> str {
+    let out: Vec<str> = []
+    let (years, months) = (s.months / 12, s.months % 12)
+    if years != 0 { out.push("${years} year${if years == 1 { "" } else { "s" }}") }
+    if months != 0 { out.push("${months} mon${if months == 1 { "" } else { "s" }}") }
+    if s.days != 0 { out.push("${s.days} day${if s.days == 1 { "" } else { "s" }}") }
+    if s.us != 0 || out.is_empty() {
+        let sign = if s.us < 0 { "-" } else if s.months < 0 || s.days < 0 { "+" } else { "" }
+        out.push("${sign}${clock_text(s.us.abs())}")
+    }
+    std.text.join(out, " ")
+}
+
+/// `1 day`, `2 hours 30 minutes`, `-01:30`, `1 year 2 mons 3 days 04:05:06`, `P1DT2H`.
+fn Span.parse(text: str) -> Option<Span> {
+    let c = Cursor { text: std.text.lower(text.trim()), at: 0 }
+    if c.text.is_empty() { return .None }
+    let out = Span { months: 0, days: 0, us: 0 }
+    let is_iso = eat(mut c, 'p')
+    let is_time = false
+    if eat(mut c, '@') {}
+    while c.at < c.text.len() {
+        if eat(mut c, ' ') || eat(mut c, ',') { continue }
+        if is_iso && eat(mut c, 't') { is_time = true; continue }
+        if c.text[c.at..c.text.len()] == "ago" { return .Some(out.neg()) }
+        let sign: i64 = if eat(mut c, '-') { -1 } else { let _ = eat(mut c, '+'); 1 }
+        let from = c.at
+        let whole = if has(c, '.') { 0 } else { number(mut c)? }
+        if has(c, ':') { c.at = from; let us: Option<i64> = try read_clock(mut c); out.us += sign * us?; continue }
+        let part: f64 = 0.0
+        if eat(mut c, '.') { let begin = c.at; let _ = number(mut c); part = std.num.parse_f64("0.${c.text[begin..c.at]}") ?? 0.0 }
+        while eat(mut c, ' ') {}
+        let start = c.at
+        while c.at < c.text.len() && std.text.is_ascii_alpha(c.text.byte(c.at)) { c.at += 1; if is_iso { break } }
+        let unit = if is_iso { if c.text[start..c.at] == "m" { if is_time { "minute" } else { "month" } } else { c.text[start..c.at].clone() } } else { c.text[start..c.at].clone() }
+        let one = unit_span(if unit == "" { "second" } else { unit })?
+        let more = one.times(part)
+        out = out.add(Span { months: one.months * whole * sign, days: one.days * whole * sign, us: one.us * whole * sign }).add(if sign < 0 { more.neg() } else { more })
+    }
+    .Some(out)
+}
+priv fn of_us(us: i64) -> Option<Span> { .Some(Span { months: 0, days: 0, us }) }
+fn unit_span(name: str) -> Option<Span> {
+    match name {
+        "microsecond" | "microseconds" | "us" | "usec" | "usecs" => of_us(1), "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" => of_us(1000),
+        "second" | "seconds" | "sec" | "secs" | "s" => of_us(1_000_000), "minute" | "minutes" | "min" | "mins" | "m" => of_us(60_000_000),
+        "hour" | "hours" | "hr" | "hrs" | "h" => of_us(3_600_000_000),
+        "day" | "days" | "d" => .Some(Span { months: 0, days: 1, us: 0 }), "week" | "weeks" | "w" => .Some(Span { months: 0, days: 7, us: 0 }),
+        "month" | "months" | "mon" | "mons" => .Some(Span { months: 1, days: 0, us: 0 }), "year" | "years" | "y" | "yr" | "yrs" => .Some(Span { months: 12, days: 0, us: 0 }),
+        "decade" | "decades" => .Some(Span { months: 120, days: 0, us: 0 }), "century" | "centuries" => .Some(Span { months: 1200, days: 0, us: 0 }),
+        _ => .None,
+    }
+}
+
+/// The 31st of a month and one month is the last day of the next.
+fn add_span(us: i64, s: Span) -> i64 {
+    if us == FOREVER || us == NEVER { return us }
+    let days = std.i64.div_floor(us, DAY_US)
+    let rest = us - days * DAY_US
+    if s.months != 0 {
+        let c = civil_of(days)
+        let month = c.year * 12 + c.month - 1 + s.months
+        let (year, m) = (std.i64.div_floor(month, 12), std.i64.rem_floor(month, 12) + 1)
+        days = days_of(year, m, std.num.min(c.day, month_days(year, m)))
+    }
+    (days + s.days) * DAY_US + rest + s.us
+}
+
+/// `age(a, b)`: years, months and days, as people count them.
+fn age_of(a: i64, b: i64) -> Span {
+    if a < b { return age_of(b, a).neg() }
+    let (da, db) = (std.i64.div_floor(a, DAY_US), std.i64.div_floor(b, DAY_US))
+    let (x, y) = (civil_of(da), civil_of(db))
+    let us = (a - da * DAY_US) - (b - db * DAY_US)
+    let days = x.day - y.day
+    let months = (x.year - y.year) * 12 + x.month - y.month
+    if us < 0 { us += DAY_US; days -= 1 }
+    if days < 0 { months -= 1; days += month_days(y.year, y.month) }
+    Span { months, days, us }
+}
+
+priv fn steps(us: i64, of: i64) -> Option<i64> { .Some(std.i64.div_floor(us, of) * of) }
+/// `date_trunc` for a time in UTC. `.None` for a unit that does not exist.
+fn trunc_stamp(unit: str, us: i64) -> Option<i64> {
+    let days = std.i64.div_floor(us, DAY_US)
+    let c = civil_of(days)
+    match std.text.lower(unit) {
+        "microsecond" | "microseconds" => .Some(us), "millisecond" | "milliseconds" => steps(us, 1000), "second" => steps(us, 1_000_000), "minute" => steps(us, 60_000_000), "hour" => steps(us, 3_600_000_000),
+        "day" => .Some(days * DAY_US), "week" => .Some((days - std.i64.rem_floor(days + 3, 7)) * DAY_US),
+        "month" => .Some(days_of(c.year, c.month, 1) * DAY_US), "quarter" => .Some(days_of(c.year, (c.month - 1) / 3 * 3 + 1, 1) * DAY_US),
+        "year" => .Some(days_of(c.year, 1, 1) * DAY_US), "decade" => .Some(days_of(std.i64.div_floor(c.year, 10) * 10, 1, 1) * DAY_US),
+        "century" => .Some(days_of((c.year - 1) / 100 * 100 + 1, 1, 1) * DAY_US),
+        _ => .None,
+    }
+}
+
+priv fn in_whole(n: i64) -> Option<Num> { .Some(Num.from_i64(n)) }
+priv fn six(us: i64) -> Num { Num { scale: 6, ..Num.from_i64(us) } }
+
+/// `extract(unit from ...)`.
+fn part_of(unit: str, us: i64) -> Option<Num> {
+    let days = std.i64.div_floor(us, DAY_US)
+    let clock = us - days * DAY_US
+    let c = civil_of(days)
+    match std.text.lower(unit) {
+        "epoch" => .Some(six(us)), "microseconds" => in_whole(clock % 60_000_000), "milliseconds" => .Some(Num { scale: 3, ..Num.from_i64(clock % 60_000_000) }),
+        "second" => .Some(six(clock % 60_000_000)), "minute" => in_whole(clock / 60_000_000 % 60), "hour" => in_whole(clock / 3_600_000_000),
+        "day" => in_whole(c.day), "month" => in_whole(c.month), "year" => in_whole(c.year), "quarter" => in_whole((c.month - 1) / 3 + 1),
+        "dow" => in_whole(std.i64.rem_floor(days + 4, 7)), "isodow" => in_whole(std.i64.rem_floor(days + 3, 7) + 1), "doy" => in_whole(days - days_of(c.year, 1, 1) + 1),
+        "decade" => in_whole(std.i64.div_floor(c.year, 10)), "century" => in_whole((c.year + 99) / 100), "timezone" => in_whole(0),
+        "week" => { let thursday = days - std.i64.rem_floor(days + 3, 7) + 3; in_whole((thursday - days_of(civil_of(thursday).year, 1, 1)) / 7 + 1) }
+        "isoyear" => in_whole(civil_of(days - std.i64.rem_floor(days + 3, 7) + 3).year),
+        _ => .None,
+    }
+}
+fn span_part(unit: str, s: Span) -> Option<Num> {
+    match std.text.lower(unit) {
+        // A year has 365.25 days here.
+        "epoch" => .Some(six((s.months / 12) * 31_557_600_000_000 + (s.months % 12) * 30 * DAY_US + s.days * DAY_US + s.us)),
+        "year" => .Some(Num.from_i64(s.months / 12)), "month" => .Some(Num.from_i64(s.months % 12)), "day" => .Some(Num.from_i64(s.days)),
+        "hour" => .Some(Num.from_i64(s.us / 3_600_000_000)), "minute" => .Some(Num.from_i64(s.us / 60_000_000 % 60)), "second" => .Some(six(s.us % 60_000_000)),
+        _ => .None,
+    }
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn wide(s: str, room: u64) -> str { let t = s.clone(); while t.len() < room { t.push(" ") }; t }
+
+/// `to_char` for times, with the patterns that programs use.
+fn stamp_format(us: i64, format: str) -> str {
+    let days = std.i64.div_floor(us, DAY_US)
+    let clock = us - days * DAY_US
+    let c = civil_of(days)
+    let hour = clock / 3_600_000_000
+    let half = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let month = MONTHS[(c.month - 1).to_u64()]
+    let weekday = WEEKDAYS[std.i64.rem_floor(days + 4, 7).to_u64()]
+    let out = ""
+    let at: u64 = 0
+    let is_short = false
+    while at < format.len() {
+        if format.byte(at) == '"' {
+            let end = format.find_from("\"", at + 1) ?? format.len()
+            out.push(format[at + 1..end])
+            at = end + 1
+            continue
+        }
+        if format.matches_at(at, "FM") { is_short = true; at += 2; continue }
+        let size: u64 = if is_short { 1 } else { 2 }
+        let room: u64 = if is_short { 1 } else { 9 }
+        let found: Option<(u64, str)> = .None
+        for (name, text) in [
+            ("HH24", pad(hour, size)), ("HH12", pad(half, size)), ("HH", pad(half, size)), ("MI", pad(clock / 60_000_000 % 60, size)), ("SS", pad(clock / 1_000_000 % 60, size)),
+            ("MS", pad(clock / 1000 % 1000, 3)), ("US", pad(clock % 1_000_000, 6)), ("YYYY", pad(c.year, 4)), ("YY", pad(c.year % 100, 2)),
+            ("MM", pad(c.month, size)), ("DDD", pad(days - days_of(c.year, 1, 1) + 1, 3)), ("DD", pad(c.day, size)), ("IW", pad((part_of("week", us) ?? Num.nan()).to_i64() ?? 0, size)),
+            ("Month", wide(month, room)), ("MONTH", wide(std.text.upper(month), room)), ("month", wide(std.text.lower(month), room)), ("Mon", month[0..3].clone()), ("MON", std.text.upper(month[0..3])), ("mon", std.text.lower(month[0..3])),
+            ("Day", wide(weekday, room)), ("DAY", wide(std.text.upper(weekday), room)), ("day", wide(std.text.lower(weekday), room)), ("Dy", weekday[0..3].clone()), ("DY", std.text.upper(weekday[0..3])), ("dy", std.text.lower(weekday[0..3])),
+            ("AM", if hour < 12 { "AM" } else { "PM" }), ("PM", if hour < 12 { "AM" } else { "PM" }), ("am", if hour < 12 { "am" } else { "pm" }), ("pm", if hour < 12 { "am" } else { "pm" }),
+            ("TZ", "UTC"), ("tz", "utc"), ("OF", "+00"), ("Q", "${(c.month - 1) / 3 + 1}"), ("D", "${std.i64.rem_floor(days + 4, 7) + 1}"),
+        ] {
+            if format.matches_at(at, name) { found = .Some((name.len(), text.clone())); break }
+        }
+        if found is .Some(hit) { out.push(hit.1); at += hit.0; is_short = false } else {
+            let end = at + 1
+            while end < format.len() && !format.is_char_boundary(end) { end += 1 }
+            out.push(format[at..end])
+            at = end
+        }
+    }
+    out
+}
